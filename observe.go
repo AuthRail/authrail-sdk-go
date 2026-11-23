@@ -91,25 +91,26 @@ type ReviewField struct {
 
 // Call carries one authenticated application assertion for an exact action phase.
 type Call struct {
-	RequestID          string
-	OperationVersionID string
-	ActionKey          string
-	PrincipalID        string
-	SessionID          string
-	ResourceID         string
-	PrincipalSource    string
-	ResourceSource     string
-	Arguments          json.RawMessage
-	FactResolutions    []FactResolution
-	Trajectory         *TrajectorySnapshot
-	ReviewSummary      *ReviewSummary
-	Traceparent        string
-	GuardEvidence      []GuardEvidence
-	guardBundleID      string
-	guardSequence      int64
-	dataBundleID       string
-	dataSequence       int64
-	dataPhase          string
+	RequestID                  string
+	OperationVersionID         string
+	ActionKey                  string
+	PrincipalID                string
+	SessionID                  string
+	ResourceID                 string
+	PrincipalSource            string
+	ResourceSource             string
+	Arguments                  json.RawMessage
+	FactResolutions            []FactResolution
+	Trajectory                 *TrajectorySnapshot
+	ReviewSummary              *ReviewSummary
+	Traceparent                string
+	GuardEvidence              []GuardEvidence
+	guardBundleID              string
+	guardSequence              int64
+	dataBundleID               string
+	dataSequence               int64
+	dataPhase                  string
+	dataHasManagedRequirements bool
 }
 
 type attribution struct {
@@ -122,6 +123,7 @@ type attribution struct {
 
 // Decision is advisory in Observe mode; RecordingStatus does not prove execution.
 type Decision struct {
+	checkedCall       *Call
 	RequestID         string                  `json:"requestId"`
 	Mode              string                  `json:"mode"`
 	Enforced          bool                    `json:"enforced"`
@@ -285,6 +287,9 @@ func (c *Client) observeRaw(ctx context.Context, call Call,
 		}
 		call = prepared
 		decision, err := c.evaluate(checkContext, call, "tool_call", "observe", nil)
+		if err == nil && decision.checkedCall != nil {
+			call = *decision.checkedCall
+		}
 		callCheck <- Observation{CallDecision: decision, CallError: err}
 		close(callDone)
 	}()
@@ -329,6 +334,9 @@ func freezeObserveCall(call Call) (Call, error) {
 	if err := decoder.Decode(&frozen); err != nil {
 		return Call{}, errors.New("Observe context is invalid")
 	}
+	frozen.guardBundleID, frozen.guardSequence = call.guardBundleID, call.guardSequence
+	frozen.dataBundleID, frozen.dataSequence, frozen.dataPhase = call.dataBundleID, call.dataSequence, call.dataPhase
+	frozen.dataHasManagedRequirements = call.dataHasManagedRequirements
 	return frozen, nil
 }
 
@@ -360,15 +368,46 @@ func (c *Client) evaluate(ctx context.Context, call Call, phase, expectedMode st
 			return nil, err
 		}
 	}
+	frozenCall, err := freezeObserveCall(call)
+	if err != nil {
+		return nil, err
+	}
+	call = frozenCall
 	if call.ReviewSummary != nil && expectedMode != "enforce" {
 		return nil, errors.New("review summary requires an Enforce call")
 	}
 	if call.guardBundleID != "" && call.dataBundleID != "" && (call.guardBundleID != call.dataBundleID || call.guardSequence != call.dataSequence) {
 		return nil, errConfigurationChanged
 	}
+	preparedInput, err := encodeIdentityInput(call, phase, result)
+	if err != nil {
+		return nil, err
+	}
 	findings, err := c.readContextual(ctx, call, phase, result)
 	if err != nil {
 		return nil, err
+	}
+	if c.dataSources != nil && call.dataHasManagedRequirements && len(findings) > 0 {
+		// Refresh once after slow interpretation; a changed signed input needs
+		// new server bindings, never client-cached or locally re-signed findings.
+		call, err = c.prepareDataCall(ctx, call, phase, true)
+		if err != nil {
+			return nil, err
+		}
+		call, err = freezeObserveCall(call)
+		if err != nil {
+			return nil, err
+		}
+		finalInput, encodeErr := encodeIdentityInput(call, phase, result)
+		if encodeErr != nil {
+			return nil, encodeErr
+		}
+		if !bytes.Equal(preparedInput, finalInput) {
+			findings, err = c.readContextual(ctx, call, phase, result)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	proof, err := c.signIdentityProof(call, phase, result)
 	if err != nil {
@@ -461,6 +500,7 @@ func (c *Client) evaluate(ctx context.Context, call Call, phase, expectedMode st
 	if call.dataBundleID != "" && (decision.BundleID == nil || *decision.BundleID != call.dataBundleID || decision.Sequence != call.dataSequence) {
 		return nil, errors.New("Data source bundle changed")
 	}
+	decision.checkedCall = &call
 	return &decision, nil
 }
 

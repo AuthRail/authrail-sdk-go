@@ -204,16 +204,27 @@ func (c *Client) prepareDataCall(ctx context.Context, call Call, phase string, r
 	if json.Unmarshal(body, &top) != nil || len(top) != 7 {
 		return call, invalidData()
 	}
-	if call.guardBundleID != "" && (*plan.BundleID != call.guardBundleID || plan.Sequence != call.guardSequence) {
+	expected := bundleExpectation(call)
+	if call.guardBundleID == "" && call.dataPhase != phase {
+		expected = nil
+	}
+	if expected != nil && (*plan.BundleID != expected.BundleID || plan.Sequence != expected.Sequence) {
 		return call, errConfigurationChanged
 	}
 	contracts := make([]dataSourceContract, len(plan.Requirements))
 	ids := map[string]bool{}
+	managedIDs := map[string]bool{}
 	for i, r := range plan.Requirements {
 		if !uuidPattern.MatchString(r.SourceVersionID) || ids[r.SourceVersionID] {
 			return call, invalidData()
 		}
 		ids[r.SourceVersionID] = true
+		for _, binding := range c.dataSources {
+			if binding.SourceVersionID == r.SourceVersionID {
+				managedIDs[r.SourceVersionID] = true
+				break
+			}
+		}
 		contracts[i], err = parseDataContract(r.Contract)
 		if err != nil {
 			return call, err
@@ -222,17 +233,29 @@ func (c *Client) prepareDataCall(ctx context.Context, call Call, phase string, r
 	manual := []FactResolution{}
 	seen := map[string]bool{}
 	for _, fact := range call.FactResolutions {
-		if len(refreshRetained) > 0 && refreshRetained[0] && ids[fact.SourceVersionID] {
+		if len(refreshRetained) > 0 && refreshRetained[0] && managedIDs[fact.SourceVersionID] {
 			continue
 		}
-		if seen[fact.SourceVersionID] || (phase == "tool_call" && ids[fact.SourceVersionID]) {
+		if seen[fact.SourceVersionID] || (phase == "tool_call" && managedIDs[fact.SourceVersionID]) {
 			return call, invalidData()
 		}
 		seen[fact.SourceVersionID] = true
-		if !ids[fact.SourceVersionID] {
+		if !managedIDs[fact.SourceVersionID] {
 			manual = append(manual, fact)
 		}
 	}
+	// Do not replace a caller-owned fact with an unavailable managed placeholder.
+	selected := []dataRequirement{}
+	selectedContracts := []dataSourceContract{}
+	for i, requirement := range plan.Requirements {
+		if managedIDs[requirement.SourceVersionID] || !seen[requirement.SourceVersionID] {
+			selected = append(selected, requirement)
+			selectedContracts = append(selectedContracts, contracts[i])
+		}
+	}
+	plan.Requirements = selected
+	contracts = selectedContracts
+	call.dataHasManagedRequirements = len(managedIDs) > 0
 	readsCtx, stop := context.WithTimeout(ctx, 10*time.Second)
 	defer stop()
 	results := make([]FactResolution, len(contracts))

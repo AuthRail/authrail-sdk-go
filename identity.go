@@ -71,6 +71,9 @@ func (c *Client) signIdentityProof(call Call, phase string, result json.RawMessa
 
 // encodeIdentityInput matches the language-neutral signed call/result bytes.
 func encodeIdentityInput(call Call, phase string, result json.RawMessage) ([]byte, error) {
+	if trajectory := call.Trajectory; trajectory != nil && ((trajectory.Generation == 0) != (trajectory.Sequence == 0) || trajectory.Generation > maxTrajectoryCounter || trajectory.Sequence > maxTrajectoryCounter) {
+		return nil, errors.New("trajectory generation and sequence are invalid")
+	}
 	args, err := decodeInputObject(call.Arguments)
 	if err != nil {
 		return nil, errors.New("Observe arguments are invalid")

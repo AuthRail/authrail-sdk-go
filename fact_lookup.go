@@ -291,7 +291,7 @@ func LookupCustomerFact(ctx context.Context, source CustomerSource, lookupKey st
 		Lookup: source.Lookup, LookupKey: lookupKey, AuthenticatedExecutor: true, Status: "unavailable"}
 	requestContext, cancel := context.WithTimeout(ctx, source.Timeout)
 	defer cancel()
-	result, err := read(requestContext, lookupKey)
+	result, err := waitFactCallback(requestContext, func() (CustomerReadResult, error) { return read(requestContext, lookupKey) })
 	if err != nil || requestContext.Err() != nil {
 		return resolution, nil
 	}
@@ -313,4 +313,36 @@ func LookupCustomerFact(ctx context.Context, source CustomerSource, lookupKey st
 	resolution.ObservedAt = result.ObservedAt.UTC().Format(time.RFC3339Nano)
 	resolution.Value = result.Value
 	return resolution, nil
+}
+
+// The application owns callback resources. Cancellation bounds this wait; an
+// ignored context cannot kill the callback goroutine. Its eventual send is buffered.
+func waitFactCallback[T any](ctx context.Context, callback func() (T, error)) (T, error) {
+	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	type completion struct {
+		value T
+		err   error
+	}
+	done := make(chan completion, 1)
+	go func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				done <- completion{err: errors.New("fact callback panicked")}
+			}
+		}()
+		value, err := callback()
+		done <- completion{value: value, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	case result := <-done:
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		return result.value, result.err
+	}
 }

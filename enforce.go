@@ -281,6 +281,9 @@ func (c *Client) checkEnforceCall(ctx context.Context, base Call, original, expe
 			decision, err = c.evaluate(ctx, prepared, "tool_call", "enforce", nil)
 		}
 		if err == nil {
+			if decision.checkedCall != nil {
+				prepared = *decision.checkedCall
+			}
 			return prepared, decision, nil
 		}
 		if !errors.Is(err, errConfigurationChanged) || attempt == 1 {
