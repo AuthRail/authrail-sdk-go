@@ -43,13 +43,13 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: AuthRail/authrail-sdk-node
-          ref: b6d96340442501c7d762dce2b05fa9a24898aef1
+          ref: 6a1af86fbcde2cfced7e4d596a8254c052fdf6fc
           path: authrail-sdk-node
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: AuthRail/authrail-sidecar
-          ref: 1e07b16e7123f524cee73e7b1b32256bc5eb04d5
+          ref: 88553ea2f18d107de4cea50b07e8bc037deedd8f
           path: authrail-sidecar
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
