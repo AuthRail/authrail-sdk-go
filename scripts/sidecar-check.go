@@ -156,7 +156,12 @@ func main() {
 	must(err)
 	check(after.Outcome == "approval_required" && effects == 2, "Go restart recovery failed")
 	_, _, err = authrail.RecoverApprovalFrom(ctx, restarted, restored, execute)
-	check(errors.As(err, &blocked) && effects == 2, "Go duplicate start crossed effect boundary")
+	var uncertain *authrail.OutcomeUnknownError
+	check(errors.As(err, &uncertain) && effects == 2, "Go duplicate start lost uncertain ownership or crossed effect boundary")
+	check(uncertain.Recovery.ActionID == actionID && uncertain.Recovery.AttemptID == restored.Call.RequestID &&
+		uncertain.Recovery.PermitID != nil && *uncertain.Recovery.PermitID == permitID &&
+		uncertain.Recovery.ProviderIdempotencyKey == "ar-"+actionID,
+		"Go duplicate start lost original recovery identity")
 	operation.ActionKey = "go-bounded-envelope"
 	largeArguments := map[string]any{"amount": 80, "padding": ""}
 	argumentBytes, err := json.Marshal(largeArguments)
