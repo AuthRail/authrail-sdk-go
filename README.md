@@ -588,7 +588,8 @@ persists application workflow state or retries a business effect.
 
 ## Continuous integration
 
-SDK CI runs on pull requests and pushes to main and the existing feature branch.
+SDK CI runs on pushes to main and the existing feature branch. Pull requests do
+not trigger another run.
 It checks Go formatting, `go vet`, and tests with the race detector. It also
 compiles an independent consumer against the committed source archive; run
 `sh scripts/check-package.sh` to check that locally. This checks packaging before

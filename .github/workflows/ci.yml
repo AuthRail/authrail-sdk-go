@@ -1,11 +1,8 @@
 name: SDK CI
 
 on:
-  workflow_call:
-  pull_request:
   push:
     branches: [main, feat/runtime-observe-adapter]
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -30,7 +27,20 @@ jobs:
       - run: go vet ./...
       - run: go test -race ./...
       - name: Compile an independent module against the source archive
-        run: sh scripts/check-package.sh
+        run: sh scripts/check-package.sh release
+      - name: Preserve verified release candidate
+        if: github.ref == 'refs/heads/main'
+        run: |
+          printf '%s\n' "$GITHUB_SHA" > release/SOURCE_SHA
+          cd release
+          sha256sum *.tar.gz SOURCE_SHA > SHA256SUMS
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: github.ref == 'refs/heads/main'
+        with:
+          name: release-package-${{ github.run_attempt }}
+          path: release/
+          if-no-files-found: error
+          retention-days: 14
 
   sidecar:
     name: Node and Go real-sidecar compatibility
