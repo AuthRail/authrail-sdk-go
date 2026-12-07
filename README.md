@@ -110,6 +110,25 @@ through a short-lived setup key, rather than a substitute for the reviewed
 configuration above. For Node.js, use the
 [Node SDK](https://github.com/AuthRail/authrail-sdk-node) with the same sidecar.
 
+## Connect without entering IDs (repository source)
+
+Current source adds `authrail.Connect(ctx, authrail.SidecarConfig{...})`. Supply
+only the loopback sidecar address, local adapter token and application private
+key. The factory reads IDs from the authenticated sidecar's current verified Rails
+and uses them for signed requests. A missing or expired configuration fails
+connection; no protected business callback runs during discovery.
+
+```go
+client, err := authrail.Connect(ctx, authrail.SidecarConfig{
+    SidecarURL: "http://127.0.0.1:7078",
+    AdapterToken: os.Getenv("AUTHRAIL_ADAPTER_TOKEN"),
+    ExecutorPrivateKey: applicationKey,
+})
+```
+
+This factory is new repository source, not a published SDK release. `NewClient`
+continues to support integrations that already supply the exact IDs.
+
 ## Observe an action
 
 Use the `executor-private.pem` and `adapter-token` saved by guided setup.

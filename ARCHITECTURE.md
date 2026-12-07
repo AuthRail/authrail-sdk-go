@@ -39,3 +39,12 @@ A session journal belongs to one sidecar instance. These client methods do not
 provide shared replica storage, central approval authority or business recovery.
 
 Direct customer fact-reader and extraction helpers bound the caller’s wait by the reviewed timeout and discard late values/errors. Cancellation is delivered to the callback, but the application still owns its requests, handles and cleanup. A callback that ignores context may keep its goroutine running; its eventual completion send is buffered and does not wait for the abandoned caller. A callback panic becomes unavailable context. Automatic Data deadlines remain a separate outer boundary. No callback failure or uncertain value retries a business write.
+
+## Connection identity
+
+`Connect` obtains organisation/deployment IDs from adapter-authenticated loopback
+`GET /integration-operations`. It requires a current unexpired verified configuration
+and binds the resolved IDs into subsequent application proofs. Discovery has a
+bounded response and deadline and never follows redirects. It holds no deployment
+credential and does not transmit the application private key. `NewClient` remains
+available for callers with explicit identity values.

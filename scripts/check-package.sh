@@ -24,6 +24,8 @@ package main
 import authrail "github.com/AuthRail/authrail-sdk-go"
 
 func main() {
+	_ = authrail.Connect
+	_ = authrail.SidecarConfig{}
 	_ = authrail.NewClient
 	_ = authrail.Discover
 	_ = authrail.LookupCustomerFact
