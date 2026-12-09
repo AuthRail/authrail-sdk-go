@@ -102,6 +102,25 @@ func paymentCardV1(input string) bool {
 }
 
 func builtinGuardHandlers() []GuardHandler {
+	targeted := []GuardHandler{}
+	for id, version := range targetedVersionsV2 {
+		mask := int(id[len(id)-1] - '0')
+		targeted = append(targeted, GuardHandler{ID: id, Version: version, Kind: "sanitize", Process: func(ctx context.Context, text string) (string, error) {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			return redactTargetedV2(text, mask), nil
+		}})
+	}
+	for id, version := range targetedVersionsV3 {
+		mask := int(id[len(id)-1] - '0')
+		targeted = append(targeted, GuardHandler{ID: id, Version: version, Kind: "sanitize", Process: func(ctx context.Context, text string) (string, error) {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			return redactTargetedV3(text, mask), nil
+		}})
+	}
 	makeRedactor := func(id, version string, detect func(string) bool) GuardHandler {
 		return GuardHandler{ID: id, Version: version, Kind: "sanitize", Process: func(ctx context.Context, value string) (string, error) {
 			if err := ctx.Err(); err != nil {
@@ -113,7 +132,7 @@ func builtinGuardHandlers() []GuardHandler {
 			return value, nil
 		}}
 	}
-	return []GuardHandler{credentialRedactionHandler(),
+	return append(targeted, []GuardHandler{credentialRedactionHandler(),
 		makeRedactor(emailRedactionHandlerID, emailRedactionHandlerVersion, emailAddressV1),
 		makeRedactor(paymentCardRedactionHandlerID, paymentCardRedactionHandlerVersion, paymentCardV1),
 		{ID: fieldWithholdingHandlerID, Version: fieldWithholdingHandlerVersion, Kind: "sanitize", Process: func(ctx context.Context, _ string) (string, error) {
@@ -122,9 +141,12 @@ func builtinGuardHandlers() []GuardHandler {
 			}
 			return "[WITHHELD]", nil
 		}},
-	}
+	}...)
 }
 
 func reservedGuardHandlerID(id string) bool {
+	if _, ok := targetedVersionsV2[id]; ok {
+		return true
+	}
 	return id == credentialRedactionHandlerID || id == emailRedactionHandlerID || id == paymentCardRedactionHandlerID || id == fieldWithholdingHandlerID
 }

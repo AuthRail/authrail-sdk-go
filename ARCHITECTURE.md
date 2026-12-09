@@ -48,3 +48,13 @@ and binds the resolved IDs into subsequent application proofs. Discovery has a
 bounded response and deadline and never follows redirects. It holds no deployment
 credential and does not transmit the application private key. `NewClient` remains
 available for callers with explicit identity values.
+
+### Targeted Guard redaction
+
+Version-pinned v2 processors replace detected sensitive spans and preserve
+surrounding text. Selected credential, email and payment-card categories can
+share one exact-target processor. A recognised unterminated private-key block is
+removed through the end of the selected text. Reserved identities cannot be
+replaced by caller handlers. Existing v1 whole-field processors retain their
+original semantics. The sidecar's exact operation/phase plan still owns which
+content may change and what evidence is required.

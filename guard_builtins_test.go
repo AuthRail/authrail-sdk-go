@@ -170,6 +170,12 @@ func TestSensitiveDataBuiltinProcessing(t *testing.T) {
 			t.Fatalf("sensitive-data classification mismatch for %q", sample.text)
 		}
 		for _, handler := range handlers {
+			if _, expanded := targetedVersionsV3[handler.ID]; expanded {
+				continue
+			}
+			if _, targeted := targetedVersionsV2[handler.ID]; targeted {
+				continue
+			}
 			expected := sample.text
 			if handler.ID == emailRedactionHandlerID && sample.email || handler.ID == paymentCardRedactionHandlerID && sample.card {
 				expected = "[REDACTED]"
