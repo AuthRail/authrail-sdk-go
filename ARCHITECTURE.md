@@ -19,6 +19,27 @@ material and pinned bundle. Caller-owned facts remain caller-owned. Evaluation,
 approval continuation and execution receipts bind the final detached snapshot;
 this refresh never repeats the business callback.
 
+## Contextual fallback preparation
+
+Before disclosing selected text for Policy Contextual AI, the adapter sends the
+normal signed evaluation envelope to local `POST /contextual-requirements`. The
+sidecar checks deterministic rules first and returns a v2 plan only for eligible
+indeterminate Policy Rails. Known decisions and missing ordinary data do not
+become model requests. The plan supplies exact fields without private business
+instructions. The sidecar owns the decision; the SDK does not infer eligibility.
+
+The adapter selects only reviewed text fields and preserves Guard disclosure
+checks, material bounds, deadlines and bundle fences. A v2 reading proof binds the
+exact request, Action version, phase, input, caller, selected material and executor
+key. The returned signed outcome is opaque to the adapter and reaches the final
+evaluator without any assessment ID or locally invented answer. Trusted AI
+uncertainty requires approval; a missing or invalid finding cannot allow execution.
+Managed Data refresh still rebinds findings when the canonical input changes.
+
+Published v1 typed-assessment Rails remain readable through the legacy contract.
+The separate application-owned Data extraction helpers retain their existing
+reviewed question and provenance model.
+
 ## Managed session ownership
 
 The adapter-authenticated local sidecar owns session admission and retirement,

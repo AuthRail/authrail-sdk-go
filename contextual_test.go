@@ -30,13 +30,20 @@ func TestContextualAutomaticRequestsBindSelectedMaterialAndIdentity(t *testing.T
 		switch r.URL.Path {
 		case "/contextual-requirements":
 			phase := r.URL.Query().Get("phase")
+			if r.Method == http.MethodPost {
+				var preflight struct{ Phase string }
+				if json.NewDecoder(r.Body).Decode(&preflight) != nil {
+					t.Error("invalid preflight")
+				}
+				phase = preflight.Phase
+			}
 			field := GuardTarget{Root: "arguments", Path: []string{"diff"}}
 			if phase == "tool_result" {
 				field = GuardTarget{Root: "result", Path: []string{"classification"}}
 			}
 			responseJSON(w, 200, contextualPlan{FormatVersion: 1, OperationVersionID: call.OperationVersionID,
 				Phase: phase, BundleID: bundle, Sequence: 1, Coverage: "evaluated",
-				Requirements: []contextualRequirement{{RailVersionID: rail, Assessment: contextualAssessment{
+				Requirements: []contextualRequirement{{RailVersionID: rail, Assessment: &contextualAssessment{
 					ID: "review_change", Phase: phase, Question: "Does this change weaken authentication?",
 					Fields: []GuardTarget{field}, Answer: json.RawMessage(`{"type":"boolean"}`)}}}})
 		case "/contextual-readings":
@@ -133,7 +140,7 @@ func TestContextualMissingOrUnprocessedMaterialNeverDiscloses(t *testing.T) {
 					Coverage: "evaluated", Requirements: []contextualRequirement{}}
 				if scenario != "disabled" && scenario != "uncovered" && scenario != "unavailable" {
 					plan.Requirements = []contextualRequirement{{RailVersionID: plan.BundleID,
-						Assessment: contextualAssessment{ID: "check_text", Phase: "tool_call", Fields: []GuardTarget{{Root: "arguments", Path: []string{"text"}}}}}}
+						Assessment: &contextualAssessment{ID: "check_text", Phase: "tool_call", Fields: []GuardTarget{{Root: "arguments", Path: []string{"text"}}}}}}
 				}
 				plan.DisclosureProcessing = scenario == "unprocessed"
 				if scenario == "uncovered" || scenario == "unavailable" {
@@ -179,7 +186,7 @@ func TestContextualDisclosureRequiresEveryExactProcessedField(t *testing.T) {
 				plan := contextualPlan{FormatVersion: 1, OperationVersionID: sampleCall().OperationVersionID, Phase: "tool_call",
 					BundleID: bundle, Coverage: "evaluated", Sequence: 1, DisclosureProcessing: true,
 					DisclosureRequirements: []GuardRequirement{requirement}, Requirements: []contextualRequirement{{RailVersionID: bundle,
-						Assessment: contextualAssessment{ID: "check_text", Phase: "tool_call", Fields: []GuardTarget{requirement.Target}}}}}
+						Assessment: &contextualAssessment{ID: "check_text", Phase: "tool_call", Fields: []GuardTarget{requirement.Target}}}}}
 				if scenario == "missing_second" {
 					other := requirement
 					other.HandlerID = "second_filter"
@@ -225,5 +232,68 @@ func TestEmptyResultRemainsInSignedInput(t *testing.T) {
 	encoded, err := encodeIdentityInput(call, "tool_result", json.RawMessage(`{}`))
 	if err != nil || string(encoded) != `{"arguments":{"amount":101},"result":{}}` {
 		t.Fatalf("empty result missing from checked input: %s %v", encoded, err)
+	}
+}
+
+func TestFallbackPreflightV2TransportHasNoAssessmentAndKnownDecisionSkipsReading(t *testing.T) {
+	for _, eligible := range []bool{false, true} {
+		t.Run(fmt.Sprint(eligible), func(t *testing.T) {
+			call := sampleCall()
+			call.Arguments = json.RawMessage(`{"diff":"Reviewed <diff> & context","secret":"not selected"}`)
+			const bundle = "11111111-1111-4111-8111-111111111111"
+			readings, plans := 0, 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/contextual-requirements":
+					plans++
+					if r.Method != http.MethodPost || r.Header.Get("Idempotency-Key") != call.ActionKey {
+						t.Error("preflight must be signed POST")
+					}
+					var value map[string]json.RawMessage
+					if json.NewDecoder(r.Body).Decode(&value) != nil || value["identityProof"] == nil || value["contextualFindings"] != nil {
+						t.Error("invalid preflight envelope")
+					}
+					requirements := []contextualRequirement{}
+					if eligible {
+						requirements = append(requirements, contextualRequirement{RailVersionID: bundle, Phase: "tool_call", Fields: []GuardTarget{{Root: "arguments", Path: []string{"diff"}}}})
+					}
+					responseJSON(w, 200, contextualPlan{FormatVersion: 2, OperationVersionID: call.OperationVersionID, Phase: "tool_call", BundleID: bundle, Sequence: 1, Coverage: "evaluated", Requirements: requirements})
+				case "/contextual-readings":
+					readings++
+					var body map[string]json.RawMessage
+					_ = json.NewDecoder(r.Body).Decode(&body)
+					if body["assessmentId"] != nil || string(body["formatVersion"]) != "2" {
+						t.Error("v2 contained assessment")
+					}
+					responseJSON(w, 200, contextualFinding{Payload: "opaque", KeyID: "key", Algorithm: "ECDSA_SHA_256", Signature: "signature"})
+				case "/evaluate":
+					var body struct {
+						Findings []contextualFinding `json:"contextualFindings"`
+					}
+					_ = json.NewDecoder(r.Body).Decode(&body)
+					if len(body.Findings) != readings {
+						t.Error("finding not transported")
+					}
+					responseJSON(w, 200, Decision{RequestID: call.RequestID, Mode: "observe", Coverage: "evaluated", Outcome: "allow"})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			client, err := NewClient(testConfig(server.URL))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = client.evaluate(context.Background(), call, "tool_call", "observe", nil); err != nil {
+				t.Fatal(err)
+			}
+			expected := 0
+			if eligible {
+				expected = 1
+			}
+			if readings != expected || plans != 1 {
+				t.Fatalf("plans %d readings %d", plans, readings)
+			}
+		})
 	}
 }

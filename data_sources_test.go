@@ -52,7 +52,14 @@ func TestDataContextualFinalRefreshBindsReceiptsAndApproval(t *testing.T) {
 					responseJSON(w, 200, map[string]any{"formatVersion": 1, "operationVersionId": enforceOperation().VersionID, "phase": r.URL.Query().Get("phase"), "bundleId": testPermitID, "sequence": 1, "coverage": "evaluated", "requirements": []map[string]any{{"sourceVersionId": testDataSourceID, "contract": contract}}})
 				case "/contextual-requirements":
 					phase := r.URL.Query().Get("phase")
-					responseJSON(w, 200, contextualPlan{FormatVersion: 1, OperationVersionID: enforceOperation().VersionID, Phase: phase, BundleID: testPermitID, Sequence: 1, Coverage: "evaluated", Requirements: []contextualRequirement{{RailVersionID: testDataSourceID, Assessment: contextualAssessment{ID: "review_invoice", Phase: phase, Fields: []GuardTarget{{Root: "arguments", Path: []string{"invoiceId"}}}}}}})
+					if r.Method == http.MethodPost {
+						var preflight struct{ Phase string }
+						if json.NewDecoder(r.Body).Decode(&preflight) != nil {
+							t.Error("invalid preflight")
+						}
+						phase = preflight.Phase
+					}
+					responseJSON(w, 200, contextualPlan{FormatVersion: 1, OperationVersionID: enforceOperation().VersionID, Phase: phase, BundleID: testPermitID, Sequence: 1, Coverage: "evaluated", Requirements: []contextualRequirement{{RailVersionID: testDataSourceID, Assessment: &contextualAssessment{ID: "review_invoice", Phase: phase, Fields: []GuardTarget{{Root: "arguments", Path: []string{"invoiceId"}}}}}}})
 				case "/contextual-readings":
 					var reading contextualRequest
 					if json.NewDecoder(r.Body).Decode(&reading) != nil {

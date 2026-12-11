@@ -33,8 +33,10 @@ type contextualAssessment struct {
 	Answer   json.RawMessage `json:"answer"`
 }
 type contextualRequirement struct {
-	RailVersionID string               `json:"railVersionId"`
-	Assessment    contextualAssessment `json:"assessment"`
+	RailVersionID string                `json:"railVersionId"`
+	Assessment    *contextualAssessment `json:"assessment,omitempty"`
+	Phase         string                `json:"phase,omitempty"`
+	Fields        []GuardTarget         `json:"fields,omitempty"`
 }
 type contextualPlan struct {
 	FormatVersion          int                     `json:"formatVersion"`
@@ -51,7 +53,7 @@ type contextualRequest struct {
 	FormatVersion      int           `json:"formatVersion"`
 	BundleID           string        `json:"bundleId"`
 	RailVersionID      string        `json:"railVersionId"`
-	AssessmentID       string        `json:"assessmentId"`
+	AssessmentID       string        `json:"assessmentId,omitempty"`
 	OperationVersionID string        `json:"operationVersionId"`
 	RequestID          string        `json:"requestId"`
 	Phase              string        `json:"phase"`
@@ -66,12 +68,18 @@ type contextualRequest struct {
 // finding absent; the deterministic rule handles that absence rather than a guessed answer.
 func (c *Client) readContextual(ctx context.Context, call Call, phase string, result json.RawMessage) ([]contextualFinding, error) {
 	query := url.Values{"operationVersionId": {call.OperationVersionID}, "phase": {phase}}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		strings.TrimSuffix(c.endpoint, "/evaluate")+"/contextual-requirements?"+query.Encode(), nil)
+	preflight, err := c.contextualPreflight(call, phase, result)
+	if err != nil {
+		return nil, err
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		strings.TrimSuffix(c.endpoint, "/evaluate")+"/contextual-requirements", bytes.NewReader(preflight))
 	if err != nil {
 		return nil, err
 	}
 	request.Header.Set("Authorization", "Bearer "+c.token)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Idempotency-Key", call.ActionKey)
 	if !validTraceparent(call.Traceparent) {
 		return nil, errors.New("trace context is invalid")
 	}
@@ -80,9 +88,30 @@ func (c *Client) readContextual(ctx context.Context, call Call, phase string, re
 	}
 	response, err := c.http.Do(request)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, errors.Join(errors.New("Contextual AI requirements are unavailable"), context.DeadlineExceeded)
+		}
 		return nil, errors.New("Contextual AI requirements are unavailable")
 	}
+	if response.StatusCode == http.StatusNotFound || response.StatusCode == http.StatusMethodNotAllowed {
+		response.Body.Close()
+		legacy, requestErr := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(c.endpoint, "/evaluate")+"/contextual-requirements?"+query.Encode(), nil)
+		if requestErr != nil {
+			return nil, requestErr
+		}
+		legacy.Header = request.Header.Clone()
+		response, err = c.http.Do(legacy)
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return nil, errors.Join(errors.New("Contextual AI requirements are unavailable"), context.DeadlineExceeded)
+			}
+			return nil, errors.New("Contextual AI requirements are unavailable")
+		}
+	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusConflict {
+		return nil, errConfigurationChanged
+	}
 	// Older runtimes cannot satisfy contextual conditions and do not expose this route.
 	if response.StatusCode == http.StatusNotFound {
 		return nil, nil
@@ -91,7 +120,7 @@ func (c *Client) readContextual(ctx context.Context, call Call, phase string, re
 		return nil, errors.New("Contextual AI requirements are unavailable")
 	}
 	var plan contextualPlan
-	if decodeContextualResponse(response.Body, 64*1024, &plan) != nil || plan.FormatVersion != 1 ||
+	if decodeContextualResponse(response.Body, 64*1024, &plan) != nil || (plan.FormatVersion != 1 && plan.FormatVersion != 2) ||
 		plan.OperationVersionID != call.OperationVersionID || plan.Phase != phase ||
 		plan.Requirements == nil || len(plan.Requirements) > 8 {
 		return nil, errors.New("Contextual AI requirements are invalid")
@@ -125,9 +154,16 @@ func (c *Client) readContextual(ctx context.Context, call Call, phase string, re
 	seen := map[string]bool{}
 	findings := []contextualFinding{}
 	for _, requirement := range plan.Requirements {
+		fallback := plan.FormatVersion == 2 && requirement.Assessment == nil
 		assessment := requirement.Assessment
+		if fallback {
+			assessment = &contextualAssessment{Phase: requirement.Phase, Fields: requirement.Fields}
+		}
+		if assessment == nil {
+			return nil, errors.New("Contextual AI requirement is invalid")
+		}
 		identity := requirement.RailVersionID + ":" + assessment.ID
-		if !uuidPattern.MatchString(requirement.RailVersionID) || !guardPathSegment.MatchString(assessment.ID) ||
+		if !uuidPattern.MatchString(requirement.RailVersionID) || (!fallback && !guardPathSegment.MatchString(assessment.ID)) || (fallback && assessment.Phase != phase) ||
 			(assessment.Phase != "tool_call" && assessment.Phase != "tool_result") ||
 			len(assessment.Fields) < 1 || len(assessment.Fields) > 4 || seen[identity] {
 			return nil, errors.New("Contextual AI assessment is invalid")
@@ -146,7 +182,11 @@ func (c *Client) readContextual(ctx context.Context, call Call, phase string, re
 		}
 		materialDigest := sha256.Sum256(material)
 		now := c.clock().Unix()
-		reading := contextualRequest{FormatVersion: 1, BundleID: plan.BundleID,
+		version := 1
+		if fallback {
+			version = 2
+		}
+		reading := contextualRequest{FormatVersion: version, BundleID: plan.BundleID,
 			RailVersionID: requirement.RailVersionID, AssessmentID: assessment.ID,
 			OperationVersionID: call.OperationVersionID, RequestID: call.RequestID, Phase: phase,
 			InputSHA256: hex.EncodeToString(inputDigest[:]), AttributionSHA256: hex.EncodeToString(attributionDigest[:]),
@@ -158,7 +198,7 @@ func (c *Client) readContextual(ctx context.Context, call Call, phase string, re
 			DeploymentID       string `json:"deploymentId"`
 			BundleID           string `json:"bundleId"`
 			RailVersionID      string `json:"railVersionId"`
-			AssessmentID       string `json:"assessmentId"`
+			AssessmentID       string `json:"assessmentId,omitempty"`
 			OperationVersionID string `json:"operationVersionId"`
 			RequestID          string `json:"requestId"`
 			Phase              string `json:"phase"`
@@ -168,7 +208,12 @@ func (c *Client) readContextual(ctx context.Context, call Call, phase string, re
 			KeySHA256          string `json:"keySha256"`
 			IssuedAt           int64  `json:"issuedAt"`
 			ExpiresAt          int64  `json:"expiresAt"`
-		}{"authrail.contextual.request.v1", c.organisationID, c.deploymentID, reading.BundleID,
+		}{func() string {
+			if fallback {
+				return "authrail.contextual.request.v2"
+			}
+			return "authrail.contextual.request.v1"
+		}(), c.organisationID, c.deploymentID, reading.BundleID,
 			reading.RailVersionID, reading.AssessmentID, reading.OperationVersionID, reading.RequestID,
 			phase, reading.InputSHA256, reading.AttributionSHA256, hex.EncodeToString(materialDigest[:]), reading.KeySHA256, now, now + 30}
 		message, err := json.Marshal(statement)
@@ -305,4 +350,39 @@ func decodeContextualResponse(body io.Reader, maximum int64, target any) error {
 		return errors.New("Contextual AI response is invalid")
 	}
 	return nil
+}
+
+// Preflight has the exact signed evaluation envelope, without any AI finding.
+func (c *Client) contextualPreflight(call Call, phase string, result json.RawMessage) ([]byte, error) {
+	proof, err := c.signIdentityProof(call, phase, result)
+	if err != nil {
+		return nil, err
+	}
+	value := map[string]any{"formatVersion": 1, "requestId": call.RequestID, "operationVersionId": call.OperationVersionID, "phase": phase, "arguments": call.Arguments, "attribution": attribution{PrincipalID: call.PrincipalID, SessionID: call.SessionID, ResourceID: optionalRef(call.ResourceID), PrincipalSource: call.PrincipalSource, ResourceSource: call.ResourceSource}, "identityProof": proof}
+	if expected := bundleExpectation(call); expected != nil {
+		value["expectedBundle"] = expected
+	}
+	if phase == "tool_result" {
+		value["result"] = result
+	}
+	if len(call.FactResolutions) > 0 {
+		value["factResolutions"] = call.FactResolutions
+	}
+	if call.Trajectory != nil {
+		value["trajectory"] = call.Trajectory
+	}
+	if len(call.GuardEvidence) > 0 {
+		value["guardEvidence"] = call.GuardEvidence
+	}
+	if phase == "tool_call" && call.ReviewSummary != nil {
+		value["reviewSummary"] = call.ReviewSummary
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	if len(encoded) > maxEvaluationRequestBytes {
+		return nil, errors.New("evaluation request exceeds its size limit")
+	}
+	return encoded, nil
 }
