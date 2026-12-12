@@ -18,10 +18,10 @@ import (
 const testDataSourceID = "77777777-7777-4777-8777-777777777777"
 
 func testDataContract() map[string]any {
-	return map[string]any{"formatVersion": 4, "kind": "sdk", "sourceIdentity": "billing.read", "accountBoundary": "account_1", "lookup": "invoice.read", "queryField": map[string]any{"root": "arguments", "path": []string{"invoiceId"}}, "factKey": "balance", "resultPath": []string{"balance"}, "valueType": "number", "maxAgeSeconds": 60, "timeoutMs": 100, "failure": "unavailable"}
+	return map[string]any{"formatVersion": 4, "kind": "customer_api", "sourceIdentity": "billing.read", "accountBoundary": "account_1", "lookup": "invoice.read", "queryField": map[string]any{"root": "arguments", "path": []string{"invoiceId"}}, "factKey": "balance", "resultPath": []string{"balance"}, "valueType": "number", "maxAgeSeconds": 60, "timeoutMs": 100, "failure": "unavailable"}
 }
 func testDataBinding(reads *atomic.Int32) DataSourceBinding {
-	return DataSourceBinding{SourceVersionID: testDataSourceID, Kind: "sdk", SourceIdentity: "billing.read", AccountBoundary: "account_1", Lookup: "invoice.read", ResolveResource: func(_ context.Context, identity DataResourceContext) (string, error) {
+	return DataSourceBinding{SourceVersionID: testDataSourceID, Kind: "customer_api", SourceIdentity: "billing.read", AccountBoundary: "account_1", Lookup: "invoice.read", ResolveResource: func(_ context.Context, identity DataResourceContext) (string, error) {
 		if identity.ResourceID != "invoice-123" {
 			return "", errors.New("wrong identity")
 		}

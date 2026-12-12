@@ -18,7 +18,7 @@ type DataResourceContext struct{ PrincipalID, SessionID, ResourceID, OperationVe
 
 // DataSourceBinding connects one exact reviewed source to private credentials and
 // an application-owned resource resolver. Read is a named read-only callback for
-// customer_api, database, mcp and sdk sources, not arbitrary agent-provided code.
+// customer_api, database and mcp sources, not arbitrary agent-provided code.
 type DataSourceBinding struct {
 	SourceVersionID     string
 	Kind                string
@@ -92,7 +92,7 @@ func registerDataSources(input []DataSourceBinding) ([]DataSourceBinding, error)
 			if !quickBooksRealmPattern.MatchString(b.ProviderAccountID) || (b.AccessTokenProvider == nil && (strings.TrimSpace(b.AccessToken) == "" || strings.ContainsAny(b.AccessToken, "\r\n"))) || (b.AccessTokenProvider != nil && b.AccessToken != "") {
 				return nil, invalidData()
 			}
-		case "customer_api", "database", "mcp", "sdk":
+		case "customer_api", "database", "mcp":
 			if !sourceNamePattern.MatchString(b.SourceIdentity) || !accountBoundaryPattern.MatchString(b.AccountBoundary) || !sourceNamePattern.MatchString(b.Lookup) || b.Read == nil {
 				return nil, invalidData()
 			}

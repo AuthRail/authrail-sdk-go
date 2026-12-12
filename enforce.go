@@ -180,6 +180,17 @@ func (c *Client) WithExecutionCheckpoint(checkpoint func(context.Context, Recove
 	return &copy
 }
 
+// WithReleasedResultCheckpoint saves the checked result to application storage
+// under the original attempt before returning it to the caller.
+func (c *Client) WithReleasedResultCheckpoint(checkpoint func(context.Context, Recovery, json.RawMessage) error) *Client {
+	if c == nil {
+		return nil
+	}
+	copy := *c
+	copy.releasedResultCheckpoint = checkpoint
+	return &copy
+}
+
 // Enforce checks the call before invoking the protected function, retains a
 // signed start receipt, and checks the result before returning it to the agent.
 func Enforce[Input, Output any](ctx context.Context, client *Client, operation Operation,
@@ -540,13 +551,25 @@ func executePermitted[Input, Output any](ctx context.Context, client *Client, ca
 		return zero, resultDecision, &EnforceBlockedError{Phase: "tool_result", EffectMayHaveOccurred: true, Decision: resultDecision}
 	}
 	if len(client.guardHandlers) > 0 {
-		// Return only the processed representation after its retained result check.
-		// The tool's original object must never bypass a result transformation.
+		// Decode only the processed representation after the retained result check.
 		var processed Output
 		if err := json.Unmarshal(encoded, &processed); err != nil {
 			return zero, resultDecision, &EnforceBlockedError{Phase: "tool_result", EffectMayHaveOccurred: true, Decision: resultDecision, Cause: err}
 		}
-		return processed, resultDecision, nil
+		result = processed
+	}
+	if client.releasedResultCheckpoint != nil {
+		identity := recovery
+		if recovery.PermitID != nil {
+			permit := *recovery.PermitID
+			identity.PermitID = &permit
+		}
+		if err := client.releasedResultCheckpoint(ctx, identity, append(json.RawMessage(nil), encoded...)); err != nil {
+			return zero, resultDecision, &EnforceBlockedError{
+				Phase: "tool_result", EffectMayHaveOccurred: true, Decision: resultDecision,
+				Cause: errors.New("the released result could not be saved"),
+			}
+		}
 	}
 	return result, resultDecision, nil
 }
@@ -668,16 +691,44 @@ func validProviderReference(value string) bool {
 	return true
 }
 
+// ExecutionStatus reads the receipt retained for the original signed attempt.
+type ExecutionStatus struct {
+	ActionID         string `json:"actionId"`
+	AttemptID        string `json:"attemptId"`
+	ActionState      string `json:"actionState"`
+	IsCurrentAttempt bool   `json:"isCurrentAttempt"`
+	LastReceipt      string `json:"lastReceipt"`
+	RecordedAt       string `json:"recordedAt"`
+}
+
+func (c *Client) ExecutionStatus(ctx context.Context, recovery Recovery) (ExecutionStatus, error) {
+	var result ExecutionStatus
+	status, err := c.submitExecution(ctx, recovery, "status", nil, &result)
+	if err != nil || status != http.StatusOK || result.ActionID != recovery.ActionID ||
+		result.AttemptID != recovery.AttemptID || result.ActionState == "" || result.LastReceipt == "" {
+		return ExecutionStatus{}, errors.New("execution status was unavailable or invalid")
+	}
+	return result, nil
+}
+
 func (c *Client) reportExecution(ctx context.Context, recovery Recovery, event string, providerReference *string) (receiptResponse, error) {
 	var receipt receiptResponse
+	status, err := c.submitExecution(ctx, recovery, event, providerReference, &receipt)
+	if err != nil || status != http.StatusCreated || !uuidPattern.MatchString(receipt.ReceiptID) || receipt.Replayed == nil {
+		return receiptResponse{}, errors.New("execution receipt was unavailable or invalid")
+	}
+	return receipt, nil
+}
+
+func (c *Client) submitExecution(ctx context.Context, recovery Recovery, event string, providerReference *string, target any) (int, error) {
 	if !uuidPattern.MatchString(recovery.ActionID) || !uuidPattern.MatchString(recovery.AttemptID) ||
 		(recovery.PermitID != nil && !uuidPattern.MatchString(*recovery.PermitID)) ||
 		!digestPattern.MatchString(recovery.InputSHA256) || !keyPattern.MatchString(recovery.ProviderIdempotencyKey) {
-		return receipt, errors.New("execution receipt is invalid")
+		return 0, errors.New("execution receipt is invalid")
 	}
-	validEvent := event == "started" || event == "succeeded" || event == "failed" || event == "unknown" || event == "reconciled_succeeded" || event == "reconciled_failed"
+	validEvent := event == "started" || event == "succeeded" || event == "failed" || event == "unknown" || event == "reconciled_succeeded" || event == "reconciled_failed" || event == "status"
 	if !validEvent || (providerReference != nil && !validProviderReference(*providerReference)) || (event == "started" && providerReference != nil) || (strings.HasPrefix(event, "reconciled_") && providerReference == nil) {
-		return receipt, errors.New("execution evidence is invalid")
+		return 0, errors.New("execution evidence is invalid")
 	}
 	key := sha256.Sum256(c.executorPrivateKey.Public().(ed25519.PublicKey))
 	keyDigest := hex.EncodeToString(key[:])
@@ -701,9 +752,13 @@ func (c *Client) reportExecution(ctx context.Context, recovery Recovery, event s
 		recovery.ProviderIdempotencyKey, providerReference, keyDigest, now, now + 30}
 	proof, err := c.signStatement(statement)
 	if err != nil {
-		return receipt, err
+		return 0, err
 	}
-	status, err := c.postLocal(ctx, "/execution-receipts", recovery.ActionID+":"+recovery.AttemptID+":"+event,
+	path := "/execution-receipts"
+	if event == "status" {
+		path += "/status"
+	}
+	return c.postLocal(ctx, path, recovery.ActionID+":"+recovery.AttemptID+":"+event,
 		struct {
 			ActionID               string        `json:"actionId"`
 			AttemptID              string        `json:"attemptId"`
@@ -715,11 +770,7 @@ func (c *Client) reportExecution(ctx context.Context, recovery Recovery, event s
 			KeySHA256              string        `json:"keySha256"`
 			Proof                  identityProof `json:"proof"`
 		}{recovery.ActionID, recovery.AttemptID, recovery.PermitID, event, recovery.InputSHA256,
-			recovery.ProviderIdempotencyKey, providerReference, keyDigest, proof}, &receipt, recovery.Traceparent)
-	if err != nil || status != http.StatusCreated || !uuidPattern.MatchString(receipt.ReceiptID) || receipt.Replayed == nil {
-		return receiptResponse{}, errors.New("execution receipt was unavailable or invalid")
-	}
-	return receipt, nil
+			recovery.ProviderIdempotencyKey, providerReference, keyDigest, proof}, target, recovery.Traceparent)
 }
 
 func (c *Client) signStatement(statement any) (identityProof, error) {

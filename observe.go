@@ -36,16 +36,19 @@ func validTraceparent(value string) bool {
 
 // Client talks only to a sidecar on the same host. It has no deployment credential.
 type Client struct {
-	endpoint            string
-	token               string
-	http                *http.Client
-	organisationID      string
-	deploymentID        string
-	executorPrivateKey  ed25519.PrivateKey
-	clock               func() time.Time
-	guardHandlers       []GuardHandler
-	dataSources         []DataSourceBinding
-	executionCheckpoint func(context.Context, Recovery) error
+	// Models calls named model configurations through this deployment's sidecar.
+	Models                   *ModelsClient
+	endpoint                 string
+	token                    string
+	http                     *http.Client
+	organisationID           string
+	deploymentID             string
+	executorPrivateKey       ed25519.PrivateKey
+	clock                    func() time.Time
+	guardHandlers            []GuardHandler
+	dataSources              []DataSourceBinding
+	executionCheckpoint      func(context.Context, Recovery) error
+	releasedResultCheckpoint func(context.Context, Recovery, json.RawMessage) error
 }
 
 // Config binds one protected application to its local sidecar and signing key.
@@ -195,7 +198,9 @@ func NewClient(config Config) (*Client, error) {
 		copyClient.Timeout = 10 * time.Second
 	}
 	copyClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &Client{endpoint: strings.TrimRight(config.SidecarURL, "/") + "/evaluate", token: config.AdapterToken, http: &copyClient,
+	base := strings.TrimRight(config.SidecarURL, "/")
+	return &Client{endpoint: base + "/evaluate", token: config.AdapterToken, http: &copyClient,
+		Models:         newModelsClient(base, config.AdapterToken, &copyClient),
 		organisationID: config.OrganisationID, deploymentID: config.DeploymentID,
 		executorPrivateKey: append(ed25519.PrivateKey(nil), config.ExecutorPrivateKey...),
 		clock:              time.Now, guardHandlers: handlers, dataSources: sources}, nil

@@ -314,8 +314,16 @@ func TestExecutionCheckpointFailurePreventsStartWithoutChangingSharedClient(t *t
 		t.Fatalf("failed checkpoint did not preserve pre-start identity: %v, starts=%d, called=%d", err, starts.Load(), called)
 	}
 	// One request's failing persistence must not change the client's other callers.
-	if _, _, _, err = Enforce(context.Background(), client, enforceOperation(), map[string]any{}, execute); err != nil || starts.Load() != 1 || called != 1 {
-		t.Fatalf("shared client inherited the private checkpoint: %v, starts=%d, called=%d", err, starts.Load(), called)
+	savedResult := false
+	resultClient := client.WithReleasedResultCheckpoint(func(_ context.Context, identity Recovery, result json.RawMessage) error {
+		if identity.ActionID != testActionID || string(result) != `{"ok":true}` {
+			return errors.New("the saved result did not match the released attempt")
+		}
+		savedResult = true
+		return nil
+	})
+	if _, _, _, err = Enforce(context.Background(), resultClient, enforceOperation(), map[string]any{}, execute); err != nil || starts.Load() != 1 || called != 1 || !savedResult {
+		t.Fatalf("the released result was not saved under the original attempt: %v, starts=%d, called=%d", err, starts.Load(), called)
 	}
 }
 
