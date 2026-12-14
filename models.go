@@ -22,11 +22,13 @@ type modelInput struct {
 	Name            string `json:"name"`
 	Input           string `json:"input"`
 	MaxOutputTokens int    `json:"maxOutputTokens,omitempty"`
+	ExecutionID     string `json:"executionId,omitempty"`
 }
 
-// ModelOptions sets an optional output limit for Invoke and Stream.
+// ModelOptions sets an optional output limit and links usage to an existing execution.
 type ModelOptions struct {
 	MaxOutputTokens int
+	ExecutionID     string
 }
 
 type ModelResponse struct {
@@ -112,6 +114,7 @@ func (c *ModelsClient) request(ctx context.Context, operation, name, input strin
 	body := modelInput{Name: name, Input: input}
 	if len(options) == 1 {
 		body.MaxOutputTokens = options[0].MaxOutputTokens
+		body.ExecutionID = options[0].ExecutionID
 	}
 	payload, err := json.Marshal(body)
 	if err != nil {
