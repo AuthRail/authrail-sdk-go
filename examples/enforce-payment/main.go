@@ -42,6 +42,13 @@ func run() error {
 	}
 	// This ledger stands in for an idempotent provider behind the protected handler.
 	providerLedger := map[string]bool{}
+	var released authrail.Recovery
+	var releasedResult json.RawMessage
+	client = client.WithReleasedResultCheckpoint(func(_ context.Context, recovery authrail.Recovery, result json.RawMessage) error {
+		released = recovery
+		releasedResult = result
+		return nil
+	})
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var input map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
@@ -77,6 +84,10 @@ func run() error {
 	handler.ServeHTTP(response, request)
 	if response.Code != http.StatusOK || len(providerLedger) != 1 {
 		return fmt.Errorf("protected HTTP request failed: %d", response.Code)
+	}
+	status, err := client.ExecutionStatus(ctx, released)
+	if err != nil || status.LastReceipt != "succeeded" || !status.IsCurrentAttempt || string(releasedResult) != `{"accepted":true}` {
+		return fmt.Errorf("original execution or released result could not be recovered")
 	}
 	return nil
 }

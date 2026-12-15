@@ -11,10 +11,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -22,6 +22,72 @@ import (
 const testActionID = "11111111-1111-4111-8111-111111111111"
 const testApprovalID = "22222222-2222-4222-8222-222222222222"
 const testPermitID = "33333333-3333-4333-8333-333333333333"
+
+// Exact Go integers must not execute under a decision over their rounded value.
+func TestEnforceRejectsLossyIntegerBeforeSidecarOrExecution(t *testing.T) {
+	var requests atomic.Int32
+	client, closeServer := enforceFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.URL.Path == "/evaluate" {
+			var request struct {
+				RequestID string `json:"requestId"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&request)
+			responseJSON(w, 200, map[string]any{"requestId": request.RequestID, "mode": "enforce",
+				"enforced": false, "coverage": "evaluated", "outcome": "allow",
+				"recordingStatus": "retained", "reportReplayed": false, "actionId": testActionID})
+			return
+		}
+		var receipt struct {
+			Event string `json:"event"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&receipt)
+		responseJSON(w, 201, map[string]any{"receiptId": testPermitID,
+			"state": map[string]string{"started": "executing", "succeeded": "succeeded"}[receipt.Event], "replayed": false})
+	})
+	defer closeServer()
+	type payment struct {
+		Amount int64 `json:"amount"`
+	}
+	called := false
+	_, _, _, err := Enforce(context.Background(), client, enforceOperation(), payment{Amount: 9007199254740993},
+		func(_ context.Context, input payment, _ ExecutionContext) (map[string]any, error) {
+			called = true
+			return map[string]any{"amount": input.Amount}, nil
+		})
+	var blocked *EnforceBlockedError
+	if !errors.As(err, &blocked) || blocked.Phase != "tool_call" || called || requests.Load() != 0 {
+		t.Fatalf("lossy numeric input reached a protected boundary: called=%v requests=%d err=%v", called, requests.Load(), err)
+	}
+}
+
+func TestIdentityInputRejectsLossyNumbersWithoutChangingOrdinaryFloats(t *testing.T) {
+	for _, test := range []struct {
+		number string
+		valid  bool
+	}{
+		{"9007199254740993", false}, {"-9007199254740993", false},
+		{"9007199254740993.0", false}, {"9.007199254740993e15", false},
+		{"0.10000000000000001", false}, {"1e-1000000000", false},
+		{"9007199254740992", true}, {"9007199254740994", true},
+		{"0.1", true}, {"1.2300e2", true}, {"1e-7", true},
+		{"0e-1000000000", true}, {"-0", true},
+	} {
+		t.Run(test.number, func(t *testing.T) {
+			call := sampleCall()
+			call.Arguments = json.RawMessage(`{"nested":[{"amount":` + test.number + `}]}`)
+			_, identityErr := encodeIdentityInput(call, "tool_call", nil)
+			_, effectErr := callInputDigest(call)
+			if (identityErr == nil) != test.valid || (effectErr == nil) != test.valid {
+				t.Fatalf("numeric acceptance differs from canonical precision: identity=%v effect=%v", identityErr, effectErr)
+			}
+			_, resultErr := encodeIdentityInput(sampleCall(), "tool_result", call.Arguments)
+			if (resultErr == nil) != test.valid {
+				t.Fatalf("result numeric acceptance differs: %v", resultErr)
+			}
+		})
+	}
+}
 
 func TestGuardProcessingHonoursCancellationEvenWhenHandlerDoesNot(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -54,7 +120,17 @@ func enforceFixture(t *testing.T, handler http.HandlerFunc, handlers ...GuardHan
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(handler)
+	server := legacySidecarServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Receipt-focused fixtures have no processing rules, but still model a
+		// reviewed plan and the same bundle used by their decisions.
+		if len(handlers) == 0 && r.URL.Path == "/guard-requirements" {
+			responseJSON(w, 200, guardPlan{FormatVersion: 1,
+				OperationVersionID: r.URL.Query().Get("operationVersionId"), Phase: r.URL.Query().Get("phase"),
+				BundleID: testPermitID, Sequence: 1, Coverage: "evaluated", Requirements: []GuardRequirement{}})
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
 	client, err := NewClient(Config{SidecarURL: server.URL,
 		AdapterToken:       "adapter-token-123456789012345678901234567890",
 		OrganisationID:     "44444444-4444-4444-8444-444444444444",
@@ -75,6 +151,9 @@ func enforceOperation() Operation {
 }
 
 func responseJSON(w http.ResponseWriter, status int, value any) {
+	if decision, ok := value.(map[string]any); ok && decision["requestId"] != nil && decision["bundleId"] == nil {
+		decision["bundleId"], decision["sequence"] = testPermitID, 1
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
@@ -144,44 +223,107 @@ func TestEnforceRetainsReceiptsAndChecksResult(t *testing.T) {
 }
 
 func TestEnforceBlocksUnprovenStartAndUnknownOutcome(t *testing.T) {
-	for _, lostStart := range []bool{true, false} {
-		t.Run(map[bool]string{true: "lost start", false: "provider unknown"}[lostStart], func(t *testing.T) {
+	for _, failure := range []string{"lost start", "replayed start", "provider unknown"} {
+		t.Run(failure, func(t *testing.T) {
 			called := 0
+			var requestID string
 			client, closeServer := enforceFixture(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/evaluate" {
 					var request struct {
 						RequestID string `json:"requestId"`
 					}
 					_ = json.NewDecoder(r.Body).Decode(&request)
+					requestID = request.RequestID
 					responseJSON(w, 200, map[string]any{"requestId": request.RequestID, "mode": "enforce",
 						"enforced": false, "coverage": "evaluated", "outcome": "allow",
 						"recordingStatus": "retained", "reportReplayed": false, "actionId": testActionID})
 					return
 				}
-				if lostStart {
+				if failure == "lost start" {
 					w.WriteHeader(503)
 					return
 				}
-				responseJSON(w, 201, map[string]any{"receiptId": testPermitID, "state": "executing", "replayed": false})
+				responseJSON(w, 201, map[string]any{"receiptId": testPermitID, "state": "executing", "replayed": failure == "replayed start"})
 			})
 			defer closeServer()
+			var checkpoint Recovery
+			client = client.WithExecutionCheckpoint(func(_ context.Context, value Recovery) error {
+				checkpoint = value
+				return nil
+			})
 			_, _, _, err := Enforce(context.Background(), client, enforceOperation(), map[string]any{},
 				func(context.Context, map[string]any, ExecutionContext) (map[string]any, error) {
 					called++
 					return nil, errors.New("provider timed out")
 				})
-			if lostStart {
-				var blocked *EnforceBlockedError
-				if !errors.As(err, &blocked) || called != 0 {
-					t.Fatalf("start should block: %v, %d", err, called)
-				}
-			} else {
-				var unknown *OutcomeUnknownError
-				if !errors.As(err, &unknown) || called != 1 || unknown.Recovery.ProviderIdempotencyKey != "ar-"+testActionID {
-					t.Fatalf("unknown outcome lost: %v, %d", err, called)
-				}
+			var unknown *OutcomeUnknownError
+			expectedCalls := 0
+			if failure == "provider unknown" {
+				expectedCalls = 1
+			}
+			if !errors.As(err, &unknown) || called != expectedCalls || unknown.Recovery.ActionID != testActionID ||
+				unknown.Recovery.AttemptID != requestID || !digestPattern.MatchString(unknown.Recovery.InputSHA256) ||
+				unknown.Recovery.ProviderIdempotencyKey != "ar-"+testActionID || !reflect.DeepEqual(checkpoint, unknown.Recovery) {
+				t.Fatalf("uncertain start/outcome lost identity or dispatched: %v called=%d", err, called)
 			}
 		})
+	}
+}
+
+func TestExecutionCheckpointFailurePreventsStartWithoutChangingSharedClient(t *testing.T) {
+	var starts atomic.Int32
+	client, closeServer := enforceFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/evaluate" {
+			var request struct {
+				RequestID string `json:"requestId"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&request)
+			responseJSON(w, 200, map[string]any{"requestId": request.RequestID, "mode": "enforce",
+				"enforced": false, "coverage": "evaluated", "outcome": "allow",
+				"recordingStatus": "retained", "reportReplayed": false, "actionId": testActionID})
+			return
+		}
+		var receipt struct {
+			Event string `json:"event"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&receipt)
+		state := "succeeded"
+		if receipt.Event == "started" {
+			starts.Add(1)
+			state = "executing"
+		}
+		responseJSON(w, 201, map[string]any{"receiptId": testPermitID, "state": state, "replayed": false})
+	})
+	defer closeServer()
+	checkpointErr := errors.New("durable checkpoint unavailable")
+	var retained Recovery
+	private := client.WithExecutionCheckpoint(func(_ context.Context, value Recovery) error {
+		retained = value
+		return checkpointErr
+	})
+	called := 0
+	execute := func(context.Context, map[string]any, ExecutionContext) (map[string]any, error) {
+		called++
+		return map[string]any{"ok": true}, nil
+	}
+	_, _, _, err := Enforce(context.Background(), private, enforceOperation(), map[string]any{}, execute)
+	var blocked *EnforceBlockedError
+	if !errors.As(err, &blocked) || !errors.Is(err, checkpointErr) || starts.Load() != 0 || called != 0 ||
+		retained.ActionID != testActionID || !uuidPattern.MatchString(retained.AttemptID) ||
+		!digestPattern.MatchString(retained.InputSHA256) || retained.ProviderIdempotencyKey != "ar-"+testActionID {
+		t.Fatalf("failed checkpoint did not preserve pre-start identity: %v, starts=%d, called=%d", err, starts.Load(), called)
+	}
+	// One request's failing persistence must not change the client's other callers.
+	savedResult := false
+	resultClient := client.WithReleasedResultCheckpoint(func(_ context.Context, identity Recovery, result json.RawMessage) error {
+		if identity.ActionID != testActionID || string(result) != `{"ok":true}` {
+			return errors.New("the saved result did not match the released attempt")
+		}
+		savedResult = true
+		return nil
+	})
+	if _, _, _, err = Enforce(context.Background(), resultClient, enforceOperation(), map[string]any{}, execute); err != nil || starts.Load() != 1 || called != 1 || !savedResult {
+		t.Fatalf("the released result was not saved under the original attempt: %v, starts=%d, called=%d", err, starts.Load(), called)
 	}
 }
 
@@ -1047,5 +1189,194 @@ func TestObservedExecutionSignsExactAttemptWithoutPermit(t *testing.T) {
 	_, err = client.ReportObservedExecution(context.Background(), call, ObservedExecutionOutcome{Event: "started", ProviderIdempotencyKey: "effect-key"})
 	if err == nil || sends != 1 {
 		t.Fatal("observed outcome accepted a start or issued another request")
+	}
+}
+
+// A configuration conflict is retryable only before retention; start and effects stay single-use.
+func TestEnforceConfigurationRenewalRepreparesOriginalInput(t *testing.T) {
+	for _, mode := range []string{"renew_once", "repeated_change", "other_conflict"} {
+		t.Run(mode, func(t *testing.T) {
+			bundleID, sequence := testPermitID, int64(1)
+			effects := 0
+			checks := map[string]int{}
+			handlerVersion := strings.Repeat("a", 64)
+			client, closeServer := enforceFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/guard-requirements":
+					phase := r.URL.Query().Get("phase")
+					root := "arguments"
+					if phase == "tool_result" {
+						root = "result"
+					}
+					responseJSON(w, 200, guardPlan{FormatVersion: 1, OperationVersionID: enforceOperation().VersionID, Phase: phase, BundleID: bundleID, Sequence: sequence, Coverage: "evaluated", Requirements: []GuardRequirement{{RailVersionID: testActionID, RuleID: "clean", Kind: "sanitize", HandlerID: "append", HandlerVersion: handlerVersion, Target: GuardTarget{Root: root, Path: []string{"text"}}}}})
+				case "/evaluate":
+					var body struct {
+						RequestID      string            `json:"requestId"`
+						Phase          string            `json:"phase"`
+						Arguments      map[string]string `json:"arguments"`
+						Result         map[string]string `json:"result"`
+						ExpectedBundle expectedBundle    `json:"expectedBundle"`
+						GuardEvidence  []GuardEvidence   `json:"guardEvidence"`
+					}
+					if json.NewDecoder(r.Body).Decode(&body) != nil || body.ExpectedBundle.BundleID != bundleID || body.ExpectedBundle.Sequence != sequence || body.Arguments["text"] != "input!" {
+						t.Error("preparation did not retain exact original input/fence")
+					}
+					checks[body.Phase]++
+					if mode != "renew_once" || checks[body.Phase] == 1 {
+						code := "configuration_changed"
+						if mode == "other_conflict" {
+							code = "unrelated_conflict"
+						}
+						sequence++
+						bundleID = fmt.Sprintf("77777777-7777-4777-8777-%012d", sequence)
+						responseJSON(w, 409, map[string]string{"code": code})
+						return
+					}
+					if body.Phase == "tool_result" {
+						if body.Result["text"] != "output!" {
+							t.Error("result transformed twice")
+						}
+						for _, proof := range body.GuardEvidence {
+							if proof.BundleID != bundleID {
+								t.Error("stale disclosure evidence")
+							}
+						}
+					}
+					responseJSON(w, 200, map[string]any{"requestId": body.RequestID, "mode": "enforce", "enforced": false, "coverage": "evaluated", "outcome": "allow", "recordingStatus": "retained", "reportReplayed": false, "actionId": testActionID, "bundleId": bundleID, "sequence": sequence})
+				case "/execution-receipts":
+					var body struct {
+						Event string `json:"event"`
+					}
+					_ = json.NewDecoder(r.Body).Decode(&body)
+					state := "succeeded"
+					if body.Event == "started" {
+						state = "executing"
+					}
+					responseJSON(w, 201, map[string]any{"receiptId": testPermitID, "state": state, "replayed": false})
+				default:
+					t.Errorf("unexpected path %s", r.URL.Path)
+					w.WriteHeader(500)
+				}
+			}, GuardHandler{ID: "append", Version: handlerVersion, Kind: "sanitize", Process: func(_ context.Context, value string) (string, error) { return value + "!", nil }})
+			defer closeServer()
+			output, _, _, err := Enforce(context.Background(), client, enforceOperation(), map[string]string{"text": "input"}, func(_ context.Context, args map[string]string, _ ExecutionContext) (map[string]string, error) {
+				effects++
+				if args["text"] != "input!" {
+					t.Error("callback transformed twice")
+				}
+				return map[string]string{"text": "output"}, nil
+			})
+			if mode == "renew_once" {
+				if err != nil || effects != 1 || output["text"] != "output!" || checks["tool_call"] != 2 || checks["tool_result"] != 2 {
+					t.Fatalf("renewal failed: %v effects=%d checks=%v", err, effects, checks)
+				}
+			} else {
+				want := 2
+				if mode == "other_conflict" {
+					want = 1
+				}
+				if err == nil || effects != 0 || checks["tool_call"] != want {
+					t.Fatalf("conflict retried unsafely: %v effects=%d checks=%v", err, effects, checks)
+				}
+			}
+		})
+	}
+}
+
+func TestApprovalStatusRefreshPreservesIntentWithoutOldVotes(t *testing.T) {
+	checks, effects := 0, 0
+	originalRequest := ""
+	client, closeServer := enforceFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			RequestID         string         `json:"requestId"`
+			ActionID          string         `json:"actionId"`
+			ApprovalRequestID string         `json:"approvalRequestId"`
+			InputSHA256       string         `json:"inputSha256"`
+			KeySHA256         string         `json:"keySha256"`
+			Proof             identityProof  `json:"proof"`
+			Arguments         map[string]int `json:"arguments"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if r.URL.Path == "/approval-permits/status" {
+			responseJSON(w, 200, map[string]any{"actionId": testActionID, "approvalRequestId": testApprovalID, "state": "permit_issued", "requiresRefresh": true, "expiresAt": time.Now().Add(-time.Minute)})
+			return
+		}
+		if r.URL.Path != "/evaluate" {
+			t.Error("refresh claimed permission or dispatched")
+			w.WriteHeader(500)
+			return
+		}
+		checks++
+		approval := testApprovalID
+		if checks == 1 {
+			originalRequest = body.RequestID
+		} else {
+			if body.RequestID == originalRequest {
+				t.Error("refresh reused original attempt")
+			}
+			approval = testPermitID
+		}
+		if body.Arguments["amount"] != 80 {
+			t.Error("changed business input")
+		}
+		responseJSON(w, 200, map[string]any{"requestId": body.RequestID, "mode": "enforce", "enforced": false, "coverage": "evaluated", "outcome": "approval_required", "recordingStatus": "retained", "reportReplayed": false, "actionId": testActionID, "approvalRequestId": approval})
+	})
+	defer closeServer()
+	execute := func(_ context.Context, args map[string]int, _ ExecutionContext) (map[string]int, error) {
+		effects++
+		return args, nil
+	}
+	_, _, _, err := Enforce(context.Background(), client, enforceOperation(), map[string]int{"amount": 80}, execute)
+	var pending *ApprovalRequired
+	if !errors.As(err, &pending) {
+		t.Fatal("missing initial approval")
+	}
+	saved, err := pending.Continuation()
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := client.ApprovalStatus(context.Background(), saved)
+	if err != nil || !status.RequiresRefresh || status.State != "permit_issued" {
+		t.Fatal("lost durable approval freshness")
+	}
+	_, _, err = RefreshApprovalFrom(context.Background(), client, saved, execute)
+	if !errors.As(err, &pending) || pending.Decision.ApprovalRequestID != testPermitID || pending.call.ActionKey != saved.Call.ActionKey || effects != 0 {
+		t.Fatalf("fresh review reused permission: %v effects=%d", err, effects)
+	}
+}
+
+func TestReconciliationOpaqueReferenceValidation(t *testing.T) {
+	delivered := []string{}
+	client, closeServer := enforceFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/execution-receipts" {
+			t.Errorf("unexpected execution target %s", r.URL.Path)
+		}
+		var body struct {
+			Event             string `json:"event"`
+			ProviderReference string `json:"providerReference"`
+		}
+		if json.NewDecoder(r.Body).Decode(&body) != nil {
+			t.Error("invalid receipt")
+		}
+		delivered = append(delivered, body.ProviderReference)
+		if body.Event != "reconciled_succeeded" {
+			t.Error("not a reconciliation")
+		}
+		responseJSON(w, 201, map[string]any{"receiptId": testPermitID, "state": "succeeded", "replayed": false})
+	})
+	defer closeServer()
+	recovery := Recovery{ActionID: testActionID, AttemptID: testApprovalID, InputSHA256: strings.Repeat("a", 64), ProviderIdempotencyKey: "ar-" + testActionID}
+	for _, reference := range []string{"projects/acme/jobs/1?x=a&b=<value>", strings.Repeat("é", 2000)} {
+		if _, err := client.Reconcile(context.Background(), recovery, reference, "succeeded"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, reference := range []string{" bad", "bad\nref", "bad\x7fref", strings.Repeat("é", 2001)} {
+		if _, err := client.Reconcile(context.Background(), recovery, reference, "succeeded"); err == nil {
+			t.Fatal("invalid reference delivered")
+		}
+	}
+	if len(delivered) != 2 {
+		t.Fatalf("reference validation leaked delivery: %d", len(delivered))
 	}
 }

@@ -71,21 +71,26 @@ func (c *Client) signIdentityProof(call Call, phase string, result json.RawMessa
 
 // encodeIdentityInput matches the language-neutral signed call/result bytes.
 func encodeIdentityInput(call Call, phase string, result json.RawMessage) ([]byte, error) {
-	var args map[string]any
-	if json.Unmarshal(call.Arguments, &args) != nil || args == nil {
+	if trajectory := call.Trajectory; trajectory != nil && ((trajectory.Generation == 0) != (trajectory.Sequence == 0) || trajectory.Generation > maxTrajectoryCounter || trajectory.Sequence > maxTrajectoryCounter) {
+		return nil, errors.New("trajectory generation and sequence are invalid")
+	}
+	args, err := decodeInputObject(call.Arguments)
+	if err != nil {
 		return nil, errors.New("Observe arguments are invalid")
 	}
 	input := struct {
 		Arguments       map[string]any      `json:"arguments"`
-		Result          map[string]any      `json:"result,omitempty"`
+		Result          json.RawMessage     `json:"result,omitempty"`
 		FactResolutions []FactResolution    `json:"factResolutions,omitempty"`
 		Trajectory      *TrajectorySnapshot `json:"trajectory,omitempty"`
 		GuardEvidence   []GuardEvidence     `json:"guardEvidence,omitempty"`
 	}{Arguments: args, FactResolutions: call.FactResolutions, Trajectory: call.Trajectory, GuardEvidence: call.GuardEvidence}
 	if phase == "tool_result" {
-		if json.Unmarshal(result, &input.Result) != nil || input.Result == nil {
+		object, err := decodeInputObject(result)
+		if err != nil {
 			return nil, errors.New("Observe result is invalid")
 		}
+		input.Result, _ = json.Marshal(object)
 	}
 	return json.Marshal(input)
 }

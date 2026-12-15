@@ -5,12 +5,43 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 )
+
+func TestDecisionAndReceiptResponsesRejectUncheckedSuffix(t *testing.T) {
+	for _, suffix := range []string{`{}`, strings.Repeat(" ", 128*1024)} {
+		t.Run(fmt.Sprintf("suffix-%d", len(suffix)), func(t *testing.T) {
+			server := legacySidecarServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/evaluate" {
+					_, _ = fmt.Fprintf(w, `{"requestId":%q,"mode":"observe","enforced":false,"coverage":"evaluated","outcome":"allow"}`, sampleCall().RequestID)
+				} else {
+					_, _ = w.Write([]byte(`{"receiptId":"00000000-0000-4000-8000-000000000001"}`))
+				}
+				_, _ = w.Write([]byte(suffix))
+			}))
+			defer server.Close()
+			client, err := NewClient(testConfig(server.URL))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := client.evaluate(context.Background(), sampleCall(), "tool_call", "observe", nil); err == nil {
+				t.Fatal("decision accepted an unchecked response suffix")
+			}
+			var receipt struct {
+				ReceiptID string `json:"receiptId"`
+			}
+			if _, err := client.postLocal(context.Background(), "/execution-receipts", "", map[string]string{}, &receipt, ""); err == nil {
+				t.Fatal("receipt accepted an unchecked response suffix")
+			}
+		})
+	}
+}
 
 func testConfig(url string) Config {
 	return Config{SidecarURL: url, AdapterToken: "abcdefghijklmnopqrstuvwxyz012345",
@@ -27,10 +58,52 @@ func sampleCall() Call {
 		Arguments: json.RawMessage(`{"amount":101}`)}
 }
 
+// A delayed retention response must fit Enforce without extending Observe or a caller's limit.
+func TestEvaluationRecordingWaitAndCallerDeadlines(t *testing.T) {
+	server := legacySidecarServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(2500 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		var body struct {
+			RequestID string `json:"requestId"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		_ = json.NewEncoder(w).Encode(map[string]any{"requestId": body.RequestID,
+			"mode": "enforce", "enforced": false, "coverage": "evaluated", "outcome": "allow"})
+	}))
+	defer server.Close()
+	client, err := NewClient(testConfig(server.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.evaluate(context.Background(), sampleCall(), "tool_call", "enforce", nil); err != nil {
+		t.Fatalf("Enforce cancelled before the retention window completed: %v", err)
+	}
+	if _, err := client.evaluate(context.Background(), sampleCall(), "tool_call", "observe", nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Observe no longer respects its short deadline: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if _, err := client.evaluate(ctx, sampleCall(), "tool_call", "enforce", nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("caller cancellation was extended: %v", err)
+	}
+	config := testConfig(server.URL)
+	config.HTTPClient = &http.Client{Timeout: 30 * time.Millisecond}
+	short, err := NewClient(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := short.evaluate(context.Background(), sampleCall(), "tool_call", "enforce", nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("caller HTTP deadline was extended: %v", err)
+	}
+}
+
 func TestObserveChecksCallAndResultWithoutBlocking(t *testing.T) {
 	var phases []string
 	var phaseMu sync.Mutex
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := legacySidecarServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/evaluate" ||
 			r.Header.Get("Authorization") != "Bearer abcdefghijklmnopqrstuvwxyz012345" ||
 			r.Header.Get("Idempotency-Key") != "invoice-123" {
@@ -105,7 +178,7 @@ func TestObserveSendsResultAfterCallCheck(t *testing.T) {
 	callStarted := make(chan struct{})
 	releaseCall := make(chan struct{})
 	resultStarted := make(chan struct{}, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+	server := legacySidecarServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		var body struct {
 			Phase string `json:"phase"`
 		}
@@ -151,7 +224,7 @@ func TestObserveSendsResultAfterCallCheck(t *testing.T) {
 }
 
 func TestObserveKeepsToolBehaviorWhenSidecarUnavailable(t *testing.T) {
-	server := httptest.NewServer(http.NotFoundHandler())
+	server := legacySidecarServer(http.NotFoundHandler())
 	url := server.URL
 	server.Close()
 	client, err := NewClient(testConfig(url))
@@ -197,7 +270,7 @@ func TestObserveFreezesSignedContextBeforeAsyncChecks(t *testing.T) {
 
 func TestObserveDoesNotWaitForSidecar(t *testing.T) {
 	release := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := legacySidecarServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-release
 		_ = json.NewEncoder(w).Encode(map[string]any{"requestId": sampleCall().RequestID,
 			"mode": "observe", "enforced": false, "coverage": "uncovered", "outcome": "indeterminate"})
@@ -230,7 +303,7 @@ func TestClientRejectsRemoteSidecar(t *testing.T) {
 
 func TestTypedObserveKeepsGoValuesAndGeneratesRequestID(t *testing.T) {
 	seenIDs := make(chan string, 2)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := legacySidecarServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
 			RequestID string `json:"requestId"`
 		}
@@ -292,4 +365,15 @@ func TestInvalidOperationStillRunsTool(t *testing.T) {
 	if toolError != nil || result != 42 || count != 1 || observed.CallError == nil {
 		t.Fatalf("invalid Operation blocked the tool: result=%d observed=%+v err=%v", result, observed, toolError)
 	}
+}
+
+// Legacy fixtures model released sidecars without the contextual discovery route.
+func legacySidecarServer(handler http.Handler) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/contextual-requirements" {
+			http.NotFound(w, r)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
 }

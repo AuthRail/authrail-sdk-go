@@ -9,13 +9,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
 	"time"
 )
+
+var errConfigurationChanged = errors.New("sidecar configuration changed before evaluation")
+
+type expectedBundle struct {
+	BundleID string `json:"bundleId"`
+	Sequence int64  `json:"sequence"`
+}
+
+const maxEvaluationRequestBytes = 512 * 1024
 
 var uuidPattern = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 var keyPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
@@ -28,14 +36,19 @@ func validTraceparent(value string) bool {
 
 // Client talks only to a sidecar on the same host. It has no deployment credential.
 type Client struct {
-	endpoint           string
-	token              string
-	http               *http.Client
-	organisationID     string
-	deploymentID       string
-	executorPrivateKey ed25519.PrivateKey
-	clock              func() time.Time
-	guardHandlers      []GuardHandler
+	// Models calls named model configurations through this deployment's sidecar.
+	Models                   *ModelsClient
+	endpoint                 string
+	token                    string
+	http                     *http.Client
+	organisationID           string
+	deploymentID             string
+	executorPrivateKey       ed25519.PrivateKey
+	clock                    func() time.Time
+	guardHandlers            []GuardHandler
+	dataSources              []DataSourceBinding
+	executionCheckpoint      func(context.Context, Recovery) error
+	releasedResultCheckpoint func(context.Context, Recovery, json.RawMessage) error
 }
 
 // Config binds one protected application to its local sidecar and signing key.
@@ -49,6 +62,8 @@ type Config struct {
 	ExecutorPrivateKey ed25519.PrivateKey
 	// GuardHandlers run only during Enforce, at exact reviewed string targets.
 	GuardHandlers []GuardHandler
+	// DataSources opts into automatic reviewed reads; nil preserves manual facts.
+	DataSources []DataSourceBinding
 }
 
 // Operation identifies the reviewed action and a stable key from the workflow.
@@ -79,22 +94,26 @@ type ReviewField struct {
 
 // Call carries one authenticated application assertion for an exact action phase.
 type Call struct {
-	RequestID          string
-	OperationVersionID string
-	ActionKey          string
-	PrincipalID        string
-	SessionID          string
-	ResourceID         string
-	PrincipalSource    string
-	ResourceSource     string
-	Arguments          json.RawMessage
-	FactResolutions    []FactResolution
-	Trajectory         *TrajectorySnapshot
-	ReviewSummary      *ReviewSummary
-	Traceparent        string
-	GuardEvidence      []GuardEvidence
-	guardBundleID      string
-	guardSequence      int64
+	RequestID                  string
+	OperationVersionID         string
+	ActionKey                  string
+	PrincipalID                string
+	SessionID                  string
+	ResourceID                 string
+	PrincipalSource            string
+	ResourceSource             string
+	Arguments                  json.RawMessage
+	FactResolutions            []FactResolution
+	Trajectory                 *TrajectorySnapshot
+	ReviewSummary              *ReviewSummary
+	Traceparent                string
+	GuardEvidence              []GuardEvidence
+	guardBundleID              string
+	guardSequence              int64
+	dataBundleID               string
+	dataSequence               int64
+	dataPhase                  string
+	dataHasManagedRequirements bool
 }
 
 type attribution struct {
@@ -107,6 +126,7 @@ type attribution struct {
 
 // Decision is advisory in Observe mode; RecordingStatus does not prove execution.
 type Decision struct {
+	checkedCall       *Call
 	RequestID         string                  `json:"requestId"`
 	Mode              string                  `json:"mode"`
 	Enforced          bool                    `json:"enforced"`
@@ -142,13 +162,13 @@ type Observation struct {
 	ResultError    error
 }
 
-// NewClient accepts only loopback HTTP and caps check latency so local decisions
+// NewClient accepts only loopback HTTP/HTTPS and caps check latency so local decisions
 // cannot redirect or indefinitely delay the protected application.
 func NewClient(config Config) (*Client, error) {
 	u, err := url.Parse(config.SidecarURL)
-	if err != nil || u.Scheme != "http" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
 		u.Path != "" || u.Hostname() != "127.0.0.1" && u.Hostname() != "::1" {
-		return nil, errors.New("sidecar URL must be a local HTTP address")
+		return nil, errors.New("sidecar URL must be a local HTTP/HTTPS address")
 	}
 	if len(config.AdapterToken) < 32 {
 		return nil, errors.New("adapter token must have at least 32 characters")
@@ -161,6 +181,10 @@ func NewClient(config Config) (*Client, error) {
 	if subtle.ConstantTimeCompare(derived, config.ExecutorPrivateKey) != 1 {
 		return nil, errors.New("executor signing key is invalid")
 	}
+	sources, err := registerDataSources(config.DataSources)
+	if err != nil {
+		return nil, err
+	}
 	handlers, err := registeredGuardHandlers(config.GuardHandlers)
 	if err != nil {
 		return nil, err
@@ -170,14 +194,16 @@ func NewClient(config Config) (*Client, error) {
 		transport = &http.Client{}
 	}
 	copyClient := *transport
-	if copyClient.Timeout == 0 || copyClient.Timeout > 2*time.Second {
-		copyClient.Timeout = 2 * time.Second
+	if copyClient.Timeout == 0 || copyClient.Timeout > 10*time.Second {
+		copyClient.Timeout = 10 * time.Second
 	}
 	copyClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &Client{endpoint: strings.TrimRight(config.SidecarURL, "/") + "/evaluate", token: config.AdapterToken, http: &copyClient,
+	base := strings.TrimRight(config.SidecarURL, "/")
+	return &Client{endpoint: base + "/evaluate", token: config.AdapterToken, http: &copyClient,
+		Models:         newModelsClient(base, config.AdapterToken, &copyClient),
 		organisationID: config.OrganisationID, deploymentID: config.DeploymentID,
 		executorPrivateKey: append(ed25519.PrivateKey(nil), config.ExecutorPrivateKey...),
-		clock:              time.Now, guardHandlers: handlers}, nil
+		clock:              time.Now, guardHandlers: handlers, dataSources: sources}, nil
 }
 
 // Observe wraps a function while preserving its Go result and error. The
@@ -258,7 +284,17 @@ func (c *Client) observeRaw(ctx context.Context, call Call,
 	callCheck := make(chan Observation, 1)
 	callDone := make(chan struct{})
 	go func() {
+		prepared, prepareErr := c.prepareDataCall(checkContext, call, "tool_call")
+		if prepareErr != nil {
+			callCheck <- Observation{CallError: prepareErr}
+			close(callDone)
+			return
+		}
+		call = prepared
 		decision, err := c.evaluate(checkContext, call, "tool_call", "observe", nil)
+		if err == nil && decision.checkedCall != nil {
+			call = *decision.checkedCall
+		}
 		callCheck <- Observation{CallDecision: decision, CallError: err}
 		close(callDone)
 	}()
@@ -290,6 +326,9 @@ func (c *Client) observeRaw(ctx context.Context, call Call,
 }
 
 func freezeObserveCall(call Call) (Call, error) {
+	if _, err := decodeInputObject(call.Arguments); err != nil {
+		return Call{}, err
+	}
 	encoded, err := json.Marshal(call)
 	if err != nil || len(encoded) > 128*1024 {
 		return Call{}, errors.New("Observe context is invalid")
@@ -300,6 +339,9 @@ func freezeObserveCall(call Call) (Call, error) {
 	if err := decoder.Decode(&frozen); err != nil {
 		return Call{}, errors.New("Observe context is invalid")
 	}
+	frozen.guardBundleID, frozen.guardSequence = call.guardBundleID, call.guardSequence
+	frozen.dataBundleID, frozen.dataSequence, frozen.dataPhase = call.dataBundleID, call.dataSequence, call.dataPhase
+	frozen.dataHasManagedRequirements = call.dataHasManagedRequirements
 	return frozen, nil
 }
 
@@ -313,15 +355,71 @@ func newRequestID() (string, error) {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", bytes[0:4], bytes[4:6], bytes[6:8], bytes[8:10], bytes[10:16]), nil
 }
 
+func bundleExpectation(call Call) *expectedBundle {
+	if call.guardBundleID != "" {
+		return &expectedBundle{call.guardBundleID, call.guardSequence}
+	}
+	if call.dataBundleID != "" {
+		return &expectedBundle{call.dataBundleID, call.dataSequence}
+	}
+	return nil
+}
+
 func (c *Client) evaluate(ctx context.Context, call Call, phase, expectedMode string, result json.RawMessage) (*Decision, error) {
+	if c.dataSources != nil && call.dataPhase != phase {
+		var err error
+		call, err = c.prepareDataCall(ctx, call, phase)
+		if err != nil {
+			return nil, err
+		}
+	}
+	frozenCall, err := freezeObserveCall(call)
+	if err != nil {
+		return nil, err
+	}
+	call = frozenCall
 	if call.ReviewSummary != nil && expectedMode != "enforce" {
 		return nil, errors.New("review summary requires an Enforce call")
+	}
+	if call.guardBundleID != "" && call.dataBundleID != "" && (call.guardBundleID != call.dataBundleID || call.guardSequence != call.dataSequence) {
+		return nil, errConfigurationChanged
+	}
+	preparedInput, err := encodeIdentityInput(call, phase, result)
+	if err != nil {
+		return nil, err
+	}
+	findings, err := c.readContextual(ctx, call, phase, result)
+	if err != nil {
+		return nil, err
+	}
+	if c.dataSources != nil && call.dataHasManagedRequirements && len(findings) > 0 {
+		// Refresh once after slow interpretation; a changed signed input needs
+		// new server bindings, never client-cached or locally re-signed findings.
+		call, err = c.prepareDataCall(ctx, call, phase, true)
+		if err != nil {
+			return nil, err
+		}
+		call, err = freezeObserveCall(call)
+		if err != nil {
+			return nil, err
+		}
+		finalInput, encodeErr := encodeIdentityInput(call, phase, result)
+		if encodeErr != nil {
+			return nil, encodeErr
+		}
+		if !bytes.Equal(preparedInput, finalInput) {
+			findings, err = c.readContextual(ctx, call, phase, result)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	proof, err := c.signIdentityProof(call, phase, result)
 	if err != nil {
 		return nil, err
 	}
 	body, err := json.Marshal(struct {
+		ExpectedBundle     *expectedBundle     `json:"expectedBundle,omitempty"`
 		FormatVersion      int                 `json:"formatVersion"`
 		RequestID          string              `json:"requestId"`
 		OperationVersionID string              `json:"operationVersionId"`
@@ -331,14 +429,16 @@ func (c *Client) evaluate(ctx context.Context, call Call, phase, expectedMode st
 		FactResolutions    []FactResolution    `json:"factResolutions,omitempty"`
 		Trajectory         *TrajectorySnapshot `json:"trajectory,omitempty"`
 		GuardEvidence      []GuardEvidence     `json:"guardEvidence,omitempty"`
+		ContextualFindings []contextualFinding `json:"contextualFindings,omitempty"`
 		ReviewSummary      *ReviewSummary      `json:"reviewSummary,omitempty"`
 		Attribution        attribution         `json:"attribution"`
 		IdentityProof      identityProof       `json:"identityProof"`
-	}{FormatVersion: 1, RequestID: call.RequestID, OperationVersionID: call.OperationVersionID,
+	}{ExpectedBundle: bundleExpectation(call), FormatVersion: 1, RequestID: call.RequestID, OperationVersionID: call.OperationVersionID,
 		Phase: phase, Arguments: call.Arguments, Result: result,
-		FactResolutions: call.FactResolutions,
-		Trajectory:      call.Trajectory,
-		GuardEvidence:   call.GuardEvidence,
+		FactResolutions:    call.FactResolutions,
+		Trajectory:         call.Trajectory,
+		GuardEvidence:      call.GuardEvidence,
+		ContextualFindings: findings,
 		ReviewSummary: func() *ReviewSummary {
 			if phase == "tool_call" {
 				return call.ReviewSummary
@@ -351,7 +451,18 @@ func (c *Client) evaluate(ctx context.Context, call Call, phase, expectedMode st
 	if err != nil {
 		return nil, err
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
+	if len(body) > maxEvaluationRequestBytes {
+		return nil, errors.New("evaluation request exceeds its size limit")
+	}
+	// Enforce waits for durable decision recording before any protected effect.
+	// Observe remains short-lived; a caller's earlier cancellation still wins.
+	timeout := 2 * time.Second
+	if expectedMode == "enforce" {
+		timeout = 10 * time.Second
+	}
+	requestCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	request, err := http.NewRequestWithContext(requestCtx, http.MethodPost, c.endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -369,11 +480,17 @@ func (c *Client) evaluate(ctx context.Context, call Call, phase, expectedMode st
 		return nil, fmt.Errorf("sidecar unavailable: %w", err)
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusConflict {
+		var conflict map[string]string
+		if decodeBoundedResponse(response.Body, 128, &conflict) == nil && len(conflict) == 1 && conflict["code"] == "configuration_changed" {
+			return nil, errConfigurationChanged
+		}
+	}
 	if response.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("sidecar returned HTTP %d", response.StatusCode)
 	}
 	var decision Decision
-	if err := json.NewDecoder(io.LimitReader(response.Body, 128*1024)).Decode(&decision); err != nil {
+	if err := decodeBoundedResponse(response.Body, 128*1024, &decision); err != nil {
 		return nil, errors.New("sidecar decision is invalid")
 	}
 	if decision.RequestID != call.RequestID || decision.Mode != expectedMode || decision.Enforced ||
@@ -385,6 +502,10 @@ func (c *Client) evaluate(ctx context.Context, call Call, phase, expectedMode st
 		(decision.BundleID == nil || *decision.BundleID != call.guardBundleID || decision.Sequence != call.guardSequence) {
 		return nil, errors.New("Guard requirements changed before evaluation")
 	}
+	if call.dataBundleID != "" && (decision.BundleID == nil || *decision.BundleID != call.dataBundleID || decision.Sequence != call.dataSequence) {
+		return nil, errors.New("Data source bundle changed")
+	}
+	decision.checkedCall = &call
 	return &decision, nil
 }
 
@@ -405,12 +526,6 @@ func validOutcome(value string) bool {
 }
 
 func jsonObject(raw json.RawMessage) bool {
-	if len(raw) == 0 || len(raw) > 64*1024 {
-		return false
-	}
-	var value map[string]any
-	if err := json.Unmarshal(raw, &value); err != nil || value == nil {
-		return false
-	}
-	return true
+	_, err := decodeInputObject(raw)
+	return err == nil
 }

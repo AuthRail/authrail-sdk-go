@@ -76,7 +76,8 @@ func ExtractContextFact(ctx context.Context, source ExtractionSource, lookupKey 
 	}
 	requestContext, cancel := context.WithTimeout(ctx, source.Timeout)
 	defer cancel()
-	result, err := extractor(requestContext, append([]byte(nil), document...))
+	copy := append([]byte(nil), document...)
+	result, err := waitFactCallback(requestContext, func() (ExtractionResult, error) { return extractor(requestContext, copy) })
 	if err != nil || requestContext.Err() != nil {
 		return resolution, nil
 	}

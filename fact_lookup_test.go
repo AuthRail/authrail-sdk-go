@@ -305,3 +305,43 @@ func TestObserveSignatureBindsFactResolution(t *testing.T) {
 		t.Fatal("changed session history passed the signature")
 	}
 }
+
+func TestCustomerFactWaitDeadlineIgnoresLateCallback(t *testing.T) {
+	source := CustomerSource{SourceVersionID: "00000000-0000-4000-8000-000000000008", SourceIdentity: "customer_api", AccountBoundary: "tenant_123", Lookup: "invoice.read", Timeout: 100 * time.Millisecond}
+	release := make(chan struct{})
+	exited := make(chan struct{})
+	observed := make(chan context.Context, 1)
+	defer func() {
+		close(release)
+		select {
+		case <-exited:
+		case <-time.After(time.Second):
+			t.Error("callback did not retain ownership of its completion")
+		}
+	}()
+	type outcome struct {
+		fact FactResolution
+		err  error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		fact, err := LookupCustomerFact(context.Background(), source, "invoice_123", func(ctx context.Context, _ string) (CustomerReadResult, error) {
+			observed <- ctx
+			<-release
+			defer close(exited)
+			return CustomerReadResult{SourceIdentity: source.SourceIdentity, AccountBoundary: source.AccountBoundary, Lookup: source.Lookup, LookupKey: "invoice_123", ObservedAt: time.Now(), Value: map[string]any{"status": "paid"}}, nil
+		})
+		done <- outcome{fact, err}
+	}()
+	select {
+	case result := <-done:
+		if result.err != nil || result.fact.Status != "unavailable" || result.fact.Value != nil {
+			t.Fatalf("late callback became evidence: %+v", result)
+		}
+	case <-time.After(750 * time.Millisecond):
+		t.Fatal("caller wait was not bounded")
+	}
+	if ctx := <-observed; ctx.Err() == nil {
+		t.Fatal("callback did not receive cancellation")
+	}
+}

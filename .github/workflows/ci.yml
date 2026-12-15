@@ -1,11 +1,8 @@
 name: SDK CI
 
 on:
-  workflow_call:
-  pull_request:
   push:
     branches: [main, feat/runtime-observe-adapter]
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -30,7 +27,20 @@ jobs:
       - run: go vet ./...
       - run: go test -race ./...
       - name: Compile an independent module against the source archive
-        run: sh scripts/check-package.sh
+        run: sh scripts/check-package.sh release
+      - name: Preserve verified release candidate
+        if: github.ref == 'refs/heads/main'
+        run: |
+          printf '%s\n' "$GITHUB_SHA" > release/SOURCE_SHA
+          cd release
+          sha256sum *.tar.gz SOURCE_SHA > SHA256SUMS
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: github.ref == 'refs/heads/main'
+        with:
+          name: release-package-${{ github.run_attempt }}
+          path: release/
+          if-no-files-found: error
+          retention-days: 14
 
   sidecar:
     name: Node and Go real-sidecar compatibility
@@ -43,13 +53,13 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: AuthRail/authrail-sdk-node
-          ref: b6d96340442501c7d762dce2b05fa9a24898aef1
+          ref: 517d69f01397e3263e91c6018f28a3f108d9d931
           path: authrail-sdk-node
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: AuthRail/authrail-sidecar
-          ref: 1e07b16e7123f524cee73e7b1b32256bc5eb04d5
+          ref: 48f38cb79ae5656b2a2152d71770c79f77cc491a
           path: authrail-sidecar
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
