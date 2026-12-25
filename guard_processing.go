@@ -59,6 +59,7 @@ func (e GuardEvidence) MarshalJSON() ([]byte, error) {
 // GuardRequirement names one exact published rule and its required processing.
 type GuardRequirement struct {
 	RailVersionID  string      `json:"railVersionId"`
+	CheckID        string      `json:"checkId,omitempty"`
 	RuleID         string      `json:"ruleId"`
 	Kind           string      `json:"kind"`
 	HandlerID      string      `json:"handlerId"`
@@ -139,7 +140,7 @@ func (c *Client) guardRequirements(ctx context.Context, call Call, phase string)
 		return guardPlan{}, errors.New("Guard requirements contract is invalid")
 	}
 	for _, requirement := range plan.Requirements {
-		if !uuidPattern.MatchString(requirement.RailVersionID) || !guardIdentifier.MatchString(requirement.RuleID) ||
+		if !uuidPattern.MatchString(requirement.RailVersionID) || (requirement.CheckID != "" && !uuidPattern.MatchString(requirement.CheckID)) || !guardIdentifier.MatchString(requirement.RuleID) ||
 			!guardIdentifier.MatchString(requirement.HandlerID) || !digestPattern.MatchString(requirement.HandlerVersion) ||
 			(requirement.Kind != "sanitize" && requirement.Kind != "transform" && requirement.Kind != "isolate") ||
 			!validGuardTarget(requirement.Target, phase) {

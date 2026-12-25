@@ -34,6 +34,7 @@ type contextualAssessment struct {
 }
 type contextualRequirement struct {
 	RailVersionID string                `json:"railVersionId"`
+	CheckID       string                `json:"checkId,omitempty"`
 	Assessment    *contextualAssessment `json:"assessment,omitempty"`
 	Phase         string                `json:"phase,omitempty"`
 	Fields        []GuardTarget         `json:"fields,omitempty"`
@@ -53,6 +54,7 @@ type contextualRequest struct {
 	FormatVersion      int           `json:"formatVersion"`
 	BundleID           string        `json:"bundleId"`
 	RailVersionID      string        `json:"railVersionId"`
+	CheckID            string        `json:"checkId,omitempty"`
 	AssessmentID       string        `json:"assessmentId,omitempty"`
 	OperationVersionID string        `json:"operationVersionId"`
 	RequestID          string        `json:"requestId"`
@@ -162,8 +164,8 @@ func (c *Client) readContextual(ctx context.Context, call Call, phase string, re
 		if assessment == nil {
 			return nil, errors.New("Contextual AI requirement is invalid")
 		}
-		identity := requirement.RailVersionID + ":" + assessment.ID
-		if !uuidPattern.MatchString(requirement.RailVersionID) || (!fallback && !guardPathSegment.MatchString(assessment.ID)) || (fallback && assessment.Phase != phase) ||
+		identity := requirement.RailVersionID + ":" + requirement.CheckID + ":" + assessment.ID
+		if !uuidPattern.MatchString(requirement.RailVersionID) || (requirement.CheckID != "" && !uuidPattern.MatchString(requirement.CheckID)) || (!fallback && !guardPathSegment.MatchString(assessment.ID)) || (fallback && assessment.Phase != phase) ||
 			(assessment.Phase != "tool_call" && assessment.Phase != "tool_result") ||
 			len(assessment.Fields) < 1 || len(assessment.Fields) > 4 || seen[identity] {
 			return nil, errors.New("Contextual AI assessment is invalid")
@@ -187,7 +189,7 @@ func (c *Client) readContextual(ctx context.Context, call Call, phase string, re
 			version = 2
 		}
 		reading := contextualRequest{FormatVersion: version, BundleID: plan.BundleID,
-			RailVersionID: requirement.RailVersionID, AssessmentID: assessment.ID,
+			RailVersionID: requirement.RailVersionID, CheckID: requirement.CheckID, AssessmentID: assessment.ID,
 			OperationVersionID: call.OperationVersionID, RequestID: call.RequestID, Phase: phase,
 			InputSHA256: hex.EncodeToString(inputDigest[:]), AttributionSHA256: hex.EncodeToString(attributionDigest[:]),
 			Material: base64.RawURLEncoding.EncodeToString(material), KeySHA256: hex.EncodeToString(keyDigest[:]),
@@ -198,6 +200,7 @@ func (c *Client) readContextual(ctx context.Context, call Call, phase string, re
 			DeploymentID       string `json:"deploymentId"`
 			BundleID           string `json:"bundleId"`
 			RailVersionID      string `json:"railVersionId"`
+			CheckID            string `json:"checkId,omitempty"`
 			AssessmentID       string `json:"assessmentId,omitempty"`
 			OperationVersionID string `json:"operationVersionId"`
 			RequestID          string `json:"requestId"`
@@ -214,7 +217,7 @@ func (c *Client) readContextual(ctx context.Context, call Call, phase string, re
 			}
 			return "authrail.contextual.request.v1"
 		}(), c.organisationID, c.deploymentID, reading.BundleID,
-			reading.RailVersionID, reading.AssessmentID, reading.OperationVersionID, reading.RequestID,
+			reading.RailVersionID, reading.CheckID, reading.AssessmentID, reading.OperationVersionID, reading.RequestID,
 			phase, reading.InputSHA256, reading.AttributionSHA256, hex.EncodeToString(materialDigest[:]), reading.KeySHA256, now, now + 30}
 		message, err := json.Marshal(statement)
 		if err != nil {
@@ -243,7 +246,7 @@ func contextualDisclosureReady(plan contextualPlan, call Call, phase string, res
 		if phase == "tool_call" && processingPhase == "tool_result" {
 			return false
 		}
-		if !uuidPattern.MatchString(requirement.RailVersionID) || !guardIdentifier.MatchString(requirement.RuleID) ||
+		if !uuidPattern.MatchString(requirement.RailVersionID) || (requirement.CheckID != "" && !uuidPattern.MatchString(requirement.CheckID)) || !guardIdentifier.MatchString(requirement.RuleID) ||
 			!guardIdentifier.MatchString(requirement.HandlerID) || !digestPattern.MatchString(requirement.HandlerVersion) ||
 			(requirement.Kind != "sanitize" && requirement.Kind != "transform" && requirement.Kind != "isolate") ||
 			!validGuardTarget(requirement.Target, processingPhase) {
