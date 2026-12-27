@@ -29,7 +29,7 @@ record to establish its effect independently.
 Install the module from your Go application directory. Pass the request context through the SDK so cancellation follows the original request.
 
 ```sh
-go get github.com/AuthRail/authrail-sdk-go@v0.2.0
+go get github.com/AuthRail/authrail-sdk-go@v0.2.1
 ```
 
 Choose the Sidecar release from the [SDK compatibility guide](https://docs.authrail.io/docs/compatibility).
@@ -43,3 +43,11 @@ For a local rule check, the SDK sends the function arguments and result to the s
 3. [Observe a call](INTEGRATION.md#observe-an-action) to see the decision. [Use Enforce](INTEGRATION.md#enforce-a-protected-action) when the function should run only after permission is granted.
 
 [Payment handler](examples/enforce-payment/main.go) · [Integration guide for this SDK](INTEGRATION.md) · [SDK and sidecar versions](https://docs.authrail.io/docs/compatibility)
+
+## Unified Rails compatibility
+
+SDK 0.2.1 carries unified check identities for Guard processing and Contextual AI. Use Sidecar 0.4.2 for unified Rails. SDK 0.2.0 and Sidecar 0.4.1 remain a supported pairing for existing Rails.
+
+## Local Git checks
+
+Install Lefthook 2.2.4 and run `lefthook install` from this repository.

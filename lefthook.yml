@@ -1,0 +1,11 @@
+pre-commit:
+  commands:
+    go-format:
+      glob: "*.go"
+      run: |
+        unformatted=$(gofmt -l {staged_files}) &&
+          { test -z "$unformatted" || { printf "%s\n" "$unformatted"; exit 1; }; }
+pre-push:
+  commands:
+    verify:
+      run: go vet ./... && go test -race ./...
