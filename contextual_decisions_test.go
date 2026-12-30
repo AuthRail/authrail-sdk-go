@@ -23,7 +23,7 @@ func decisionsTestSource(question DecisionsQuestion) ExtractionSource {
 	return source
 }
 
-func TestOpenAIDecisionsPredicateProducesReviewedFact(t *testing.T) {
+func checkOpenAIDecisionsPredicateProducesReviewedFact(t *testing.T) {
 	question := DecisionsQuestion{Type: "predicate", Instructions: "Does the message contain a payment card number?", MinConfidence: .8}
 	source := decisionsTestSource(question)
 	if source.ModelConfigSHA256 != "60df13567aaa08f8132106c431a80a0923af5d6d126b83565cfdf37d284fc27f" {
@@ -58,7 +58,7 @@ func TestOpenAIDecisionsPredicateProducesReviewedFact(t *testing.T) {
 	}
 }
 
-func TestOpenAIDecisionsChoiceAndScore(t *testing.T) {
+func checkOpenAIDecisionsChoiceAndScore(t *testing.T) {
 	cases := []struct {
 		name      string
 		question  DecisionsQuestion
@@ -95,7 +95,7 @@ func TestOpenAIDecisionsChoiceAndScore(t *testing.T) {
 	}
 }
 
-func TestOpenAIDecisionsRefusalAndUncertainty(t *testing.T) {
+func checkOpenAIDecisionsRefusalAndUncertainty(t *testing.T) {
 	question := DecisionsQuestion{Type: "predicate", Instructions: "Does the message contain a payment card number?", MinConfidence: .8}
 	source := decisionsTestSource(question)
 	for _, answer := range []string{`{"type":"refusal","name":"fact"}`,
@@ -117,7 +117,7 @@ func TestOpenAIDecisionsRefusalAndUncertainty(t *testing.T) {
 	}
 }
 
-func TestOpenAIDecisionsRejectsWrongContractAndResponse(t *testing.T) {
+func checkOpenAIDecisionsRejectsWrongContractAndResponse(t *testing.T) {
 	question := DecisionsQuestion{Type: "choice", Instructions: "Classify the ticket.",
 		Choices: []string{"billing", "other"}, MinConfidence: .8}
 	source := decisionsTestSource(question)
@@ -144,4 +144,11 @@ func TestOpenAIDecisionsRejectsWrongContractAndResponse(t *testing.T) {
 	if err != nil || resolution.Status != "unavailable" || resolution.Value != nil {
 		t.Fatalf("unreviewed output became a fact: %+v %v", resolution, err)
 	}
+}
+
+func TestProviderDecisionFacts(t *testing.T) {
+	t.Run("OpenAIDecisionsPredicateProducesReviewedFact", checkOpenAIDecisionsPredicateProducesReviewedFact)
+	t.Run("OpenAIDecisionsChoiceAndScore", checkOpenAIDecisionsChoiceAndScore)
+	t.Run("OpenAIDecisionsRefusalAndUncertainty", checkOpenAIDecisionsRefusalAndUncertainty)
+	t.Run("OpenAIDecisionsRejectsWrongContractAndResponse", checkOpenAIDecisionsRejectsWrongContractAndResponse)
 }

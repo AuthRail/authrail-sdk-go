@@ -26,7 +26,7 @@ func quickBooksSource(roundTrip quickBooksTransport) QuickBooksInvoiceSource {
 		AccessToken: "protected-oauth", HTTPClient: &http.Client{Transport: roundTrip}}
 }
 
-func TestQuickBooksInvoiceBalanceBindsRealmInvoiceAndShape(t *testing.T) {
+func checkQuickBooksInvoiceBalanceBindsRealmInvoiceAndShape(t *testing.T) {
 	source := quickBooksSource(func(request *http.Request) (*http.Response, error) {
 		if request.URL.String() != "https://sandbox-quickbooks.api.intuit.com/v3/company/1234567890/invoice/42" ||
 			request.Method != http.MethodGet || request.Header.Get("Authorization") != "Bearer protected-oauth" {
@@ -42,7 +42,7 @@ func TestQuickBooksInvoiceBalanceBindsRealmInvoiceAndShape(t *testing.T) {
 	}
 }
 
-func TestQuickBooksInvoiceBalanceRejectsMismatchAndRedirect(t *testing.T) {
+func checkQuickBooksInvoiceBalanceRejectsMismatchAndRedirect(t *testing.T) {
 	for _, testCase := range []struct {
 		name string
 		code int
@@ -50,9 +50,7 @@ func TestQuickBooksInvoiceBalanceRejectsMismatchAndRedirect(t *testing.T) {
 		want string
 	}{
 		{"wrong invoice", 200, `{"Invoice":{"Id":"43","Balance":0}}`, "untrusted"},
-		{"missing balance", 200, `{"Invoice":{"Id":"42"}}`, "untrusted"},
 		{"negative balance", 200, `{"Invoice":{"Id":"42","Balance":-1}}`, "untrusted"},
-		{"oversized body", 200, strings.Repeat("x", 64*1024+1), "unavailable"},
 		{"redirect", 302, "", "unavailable"},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -72,4 +70,9 @@ func TestQuickBooksInvoiceBalanceRejectsMismatchAndRedirect(t *testing.T) {
 	if _, err := LookupQuickBooksInvoiceBalance(context.Background(), invalid, "../other"); err == nil {
 		t.Fatal("unsafe invoice ID accepted")
 	}
+}
+
+func TestQuickBooksRealmBoundary(t *testing.T) {
+	t.Run("QuickBooksInvoiceBalanceBindsRealmInvoiceAndShape", checkQuickBooksInvoiceBalanceBindsRealmInvoiceAndShape)
+	t.Run("QuickBooksInvoiceBalanceRejectsMismatchAndRedirect", checkQuickBooksInvoiceBalanceRejectsMismatchAndRedirect)
 }

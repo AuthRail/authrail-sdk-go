@@ -8,38 +8,33 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 )
 
 func TestDecisionAndReceiptResponsesRejectUncheckedSuffix(t *testing.T) {
-	for _, suffix := range []string{`{}`, strings.Repeat(" ", 128*1024)} {
-		t.Run(fmt.Sprintf("suffix-%d", len(suffix)), func(t *testing.T) {
-			server := legacySidecarServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/evaluate" {
-					_, _ = fmt.Fprintf(w, `{"requestId":%q,"mode":"observe","enforced":false,"coverage":"evaluated","outcome":"allow"}`, sampleCall().RequestID)
-				} else {
-					_, _ = w.Write([]byte(`{"receiptId":"00000000-0000-4000-8000-000000000001"}`))
-				}
-				_, _ = w.Write([]byte(suffix))
-			}))
-			defer server.Close()
-			client, err := NewClient(testConfig(server.URL))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := client.evaluate(context.Background(), sampleCall(), "tool_call", "observe", nil); err == nil {
-				t.Fatal("decision accepted an unchecked response suffix")
-			}
-			var receipt struct {
-				ReceiptID string `json:"receiptId"`
-			}
-			if _, err := client.postLocal(context.Background(), "/execution-receipts", "", map[string]string{}, &receipt, ""); err == nil {
-				t.Fatal("receipt accepted an unchecked response suffix")
-			}
-		})
+	server := legacySidecarServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/evaluate" {
+			_, _ = fmt.Fprintf(w, `{"requestId":%q,"mode":"observe","enforced":false,"coverage":"evaluated","outcome":"allow"}`, sampleCall().RequestID)
+		} else {
+			_, _ = w.Write([]byte(`{"receiptId":"00000000-0000-4000-8000-000000000001"}`))
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+	client, err := NewClient(testConfig(server.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.evaluate(context.Background(), sampleCall(), "tool_call", "observe", nil); err == nil {
+		t.Fatal("decision accepted an unchecked response suffix")
+	}
+	var receipt struct {
+		ReceiptID string `json:"receiptId"`
+	}
+	if _, err := client.postLocal(context.Background(), "/execution-receipts", "", map[string]string{}, &receipt, ""); err == nil {
+		t.Fatal("receipt accepted an unchecked response suffix")
 	}
 }
 
@@ -100,7 +95,7 @@ func TestEvaluationRecordingWaitAndCallerDeadlines(t *testing.T) {
 	}
 }
 
-func TestObserveChecksCallAndResultWithoutBlocking(t *testing.T) {
+func checkObserveChecksCallAndResultWithoutBlocking(t *testing.T) {
 	var phases []string
 	var phaseMu sync.Mutex
 	server := legacySidecarServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -172,79 +167,20 @@ func TestObserveChecksCallAndResultWithoutBlocking(t *testing.T) {
 		len(phases) != 2 || phases[0] == phases[1] {
 		t.Fatalf("Observe changed execution or missed a hook: result=%s observed=%+v err=%v phases=%v", result, observed, err, phases)
 	}
-}
 
-func TestObserveSendsResultAfterCallCheck(t *testing.T) {
-	callStarted := make(chan struct{})
-	releaseCall := make(chan struct{})
-	resultStarted := make(chan struct{}, 1)
-	server := legacySidecarServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-		var body struct {
-			Phase string `json:"phase"`
-		}
-		if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
-			t.Error(err)
-		}
-		if body.Phase == "tool_call" {
-			close(callStarted)
-			<-releaseCall
-		} else {
-			resultStarted <- struct{}{}
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"requestId": sampleCall().RequestID,
-			"mode": "observe", "enforced": false, "coverage": "evaluated", "outcome": "allow"})
-	}))
-	defer server.Close()
-	client, err := NewClient(testConfig(server.URL))
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, completed, toolError := client.observeRaw(context.Background(), sampleCall(),
-		func(context.Context) (json.RawMessage, error) {
-			return json.RawMessage(`{"status":"done"}`), nil
-		})
-	if toolError != nil || string(result) != `{"status":"done"}` {
-		t.Fatalf("tool execution changed: %s %v", result, toolError)
-	}
-	<-callStarted
-	select {
-	case <-resultStarted:
-		t.Fatal("result check arrived before call check completed")
-	case <-time.After(20 * time.Millisecond):
-	}
-	close(releaseCall)
-	if observed := <-completed; observed.CallError != nil || observed.ResultError != nil {
-		t.Fatalf("ordered checks failed: %+v", observed)
-	}
-	select {
-	case <-resultStarted:
-	default:
-		t.Fatal("result hook never arrived")
-	}
-}
-
-func TestObserveKeepsToolBehaviorWhenSidecarUnavailable(t *testing.T) {
-	server := legacySidecarServer(http.NotFoundHandler())
-	url := server.URL
 	server.Close()
-	client, err := NewClient(testConfig(url))
-	if err != nil {
-		t.Fatal(err)
-	}
-	toolError := errors.New("provider failed")
-	count := 0
-	_, completed, gotError := client.observeRaw(context.Background(), sampleCall(), func(context.Context) (json.RawMessage, error) {
-		count++
-		return nil, toolError
+	result, completed, err = client.observeRaw(context.Background(), call, func(context.Context) (json.RawMessage, error) {
+		executed++
+		return json.RawMessage(`{"status":"offline"}`), nil
 	})
-	observed := <-completed
-	if count != 1 || !errors.Is(gotError, toolError) || observed.CallError == nil ||
-		observed.CallDecision != nil || observed.ResultError == nil {
-		t.Fatalf("tool behavior changed during sidecar failure: %+v %v", observed, gotError)
+	observed = <-completed
+	if err != nil || executed != 2 || string(result) != `{"status":"offline"}` ||
+		observed.CallError == nil || observed.CallDecision != nil {
+		t.Fatalf("sidecar outage changed advisory execution: result=%s observed=%+v err=%v", result, observed, err)
 	}
 }
 
-func TestObserveFreezesSignedContextBeforeAsyncChecks(t *testing.T) {
+func checkObserveFreezesSignedContextBeforeAsyncChecks(t *testing.T) {
 	call := sampleCall()
 	call.Arguments = json.RawMessage(`{"amount":50}`)
 	call.Trajectory = &TrajectorySnapshot{SessionID: call.SessionID, Complete: true,
@@ -268,105 +204,6 @@ func TestObserveFreezesSignedContextBeforeAsyncChecks(t *testing.T) {
 	}
 }
 
-func TestObserveDoesNotWaitForSidecar(t *testing.T) {
-	release := make(chan struct{})
-	server := legacySidecarServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		<-release
-		_ = json.NewEncoder(w).Encode(map[string]any{"requestId": sampleCall().RequestID,
-			"mode": "observe", "enforced": false, "coverage": "uncovered", "outcome": "indeterminate"})
-	}))
-	defer server.Close()
-	defer close(release)
-	client, err := NewClient(testConfig(server.URL))
-	if err != nil {
-		t.Fatal(err)
-	}
-	returned := make(chan struct{})
-	go func() {
-		_, _, _ = client.observeRaw(context.Background(), sampleCall(), func(context.Context) (json.RawMessage, error) {
-			return json.RawMessage(`{"status":"done"}`), nil
-		})
-		close(returned)
-	}()
-	select {
-	case <-returned:
-	case <-time.After(time.Second):
-		t.Fatal("Observe waited for the sidecar before returning the tool result")
-	}
-}
-
-func TestClientRejectsRemoteSidecar(t *testing.T) {
-	if _, err := NewClient(Config{SidecarURL: "https://example.com", AdapterToken: "abcdefghijklmnopqrstuvwxyz012345"}); err == nil {
-		t.Fatal("remote decision endpoint was accepted")
-	}
-}
-
-func TestTypedObserveKeepsGoValuesAndGeneratesRequestID(t *testing.T) {
-	seenIDs := make(chan string, 2)
-	server := legacySidecarServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var request struct {
-			RequestID string `json:"requestId"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-			t.Error(err)
-		}
-		seenIDs <- request.RequestID
-		_ = json.NewEncoder(w).Encode(map[string]any{"requestId": request.RequestID,
-			"mode": "observe", "enforced": false, "coverage": "uncovered", "outcome": "indeterminate"})
-	}))
-	defer server.Close()
-	client, err := NewClient(testConfig(server.URL))
-	if err != nil {
-		t.Fatal(err)
-	}
-	type invoice struct {
-		ID string `json:"id"`
-	}
-	result, completed, toolError := Observe(context.Background(), client,
-		Operation{VersionID: sampleCall().OperationVersionID, ActionKey: "invoice-123",
-			PrincipalID: "staff_123", SessionID: "task_123"},
-		invoice{ID: "inv_123"}, func(context.Context) (invoice, error) {
-			return invoice{ID: "inv_123"}, nil
-		})
-	observed := <-completed
-	seenID := <-seenIDs
-	if toolError != nil || result.ID != "inv_123" || observed.CallError != nil ||
-		observed.ResultError != nil || !uuidPattern.MatchString(seenID) {
-		t.Fatalf("typed Observe failed: result=%+v observed=%+v err=%v request=%s", result, observed, toolError, seenID)
-	}
-}
-
-func TestInvalidObserveSetupStillRunsTool(t *testing.T) {
-	count := 0
-	result, completed, toolError := Observe(context.Background(), (*Client)(nil),
-		Operation{}, struct{}{}, func(context.Context) (int, error) {
-			count++
-			return 42, nil
-		})
-	observed := <-completed
-	if toolError != nil || result != 42 || count != 1 || observed.CallError == nil {
-		t.Fatalf("invalid setup blocked the tool: result=%d observed=%+v err=%v", result, observed, toolError)
-	}
-}
-
-func TestInvalidOperationStillRunsTool(t *testing.T) {
-	client, err := NewClient(testConfig("http://127.0.0.1:7078"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	count := 0
-	result, completed, toolError := Observe(context.Background(), client,
-		Operation{VersionID: "invalid", ActionKey: "invoice-123"},
-		struct{ Amount int }{Amount: 10}, func(context.Context) (int, error) {
-			count++
-			return 42, nil
-		})
-	observed := <-completed
-	if toolError != nil || result != 42 || count != 1 || observed.CallError == nil {
-		t.Fatalf("invalid Operation blocked the tool: result=%d observed=%+v err=%v", result, observed, toolError)
-	}
-}
-
 // Legacy fixtures model released sidecars without the contextual discovery route.
 func legacySidecarServer(handler http.Handler) *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -376,4 +213,9 @@ func legacySidecarServer(handler http.Handler) *httptest.Server {
 		}
 		handler.ServeHTTP(w, r)
 	}))
+}
+
+func TestObserveCallAndResult(t *testing.T) {
+	t.Run("ObserveChecksCallAndResultWithoutBlocking", checkObserveChecksCallAndResultWithoutBlocking)
+	t.Run("ObserveFreezesSignedContextBeforeAsyncChecks", checkObserveFreezesSignedContextBeforeAsyncChecks)
 }

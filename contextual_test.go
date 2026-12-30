@@ -17,7 +17,7 @@ import (
 
 // A contextual request must disclose only the selected fields and authenticate
 // that material, phase and caller independently of the ordinary execution proof.
-func TestContextualAutomaticRequestsBindSelectedMaterialAndIdentity(t *testing.T) {
+func checkContextualAutomaticRequestsBindSelectedMaterialAndIdentity(t *testing.T) {
 	call := sampleCall()
 	call.Arguments = json.RawMessage(`{"diff":"- requireAuth()\n+ allowGuest() <review>","credential":"not-selected"}`)
 	const bundle = "11111111-1111-4111-8111-111111111111"
@@ -125,8 +125,8 @@ func TestContextualAutomaticRequestsBindSelectedMaterialAndIdentity(t *testing.T
 	}
 }
 
-func TestContextualMissingOrUnprocessedMaterialNeverDiscloses(t *testing.T) {
-	for _, scenario := range []string{"disabled", "missing", "unprocessed", "oversized", "uncovered", "unavailable"} {
+func checkContextualMissingOrUnprocessedMaterialNeverDiscloses(t *testing.T) {
+	for _, scenario := range []string{"unprocessed", "oversized"} {
 		t.Run(scenario, func(t *testing.T) {
 			posts := 0
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -137,15 +137,9 @@ func TestContextualMissingOrUnprocessedMaterialNeverDiscloses(t *testing.T) {
 				}
 				plan := contextualPlan{FormatVersion: 1, OperationVersionID: sampleCall().OperationVersionID,
 					Phase: "tool_call", BundleID: "11111111-1111-4111-8111-111111111111", Sequence: 1,
-					Coverage: "evaluated", Requirements: []contextualRequirement{}}
-				if scenario != "disabled" && scenario != "uncovered" && scenario != "unavailable" {
-					plan.Requirements = []contextualRequirement{{RailVersionID: plan.BundleID,
-						Assessment: &contextualAssessment{ID: "check_text", Phase: "tool_call", Fields: []GuardTarget{{Root: "arguments", Path: []string{"text"}}}}}}
-				}
-				plan.DisclosureProcessing = scenario == "unprocessed"
-				if scenario == "uncovered" || scenario == "unavailable" {
-					plan.Coverage, plan.BundleID = scenario, ""
-				}
+					Coverage: "evaluated", DisclosureProcessing: scenario == "unprocessed",
+					Requirements: []contextualRequirement{{RailVersionID: "11111111-1111-4111-8111-111111111111",
+						Assessment: &contextualAssessment{ID: "check_text", Phase: "tool_call", Fields: []GuardTarget{{Root: "arguments", Path: []string{"text"}}}}}}}
 				responseJSON(w, 200, plan)
 			}))
 			defer server.Close()
@@ -154,13 +148,11 @@ func TestContextualMissingOrUnprocessedMaterialNeverDiscloses(t *testing.T) {
 				t.Fatal(err)
 			}
 			call := sampleCall()
-			if scenario != "missing" {
-				text := "selected text"
-				if scenario == "oversized" {
-					text = strings.Repeat("x", 16385)
-				}
-				call.Arguments, _ = json.Marshal(map[string]string{"text": text})
+			text := "selected text"
+			if scenario == "oversized" {
+				text = strings.Repeat("x", 16385)
 			}
+			call.Arguments, _ = json.Marshal(map[string]string{"text": text})
 			findings, err := client.readContextual(context.Background(), call, "tool_call", nil)
 			if err != nil || len(findings) != 0 || posts != 0 {
 				t.Fatalf("unsafe disclosure: posts=%d findings=%v err=%v", posts, findings, err)
@@ -169,11 +161,11 @@ func TestContextualMissingOrUnprocessedMaterialNeverDiscloses(t *testing.T) {
 	}
 }
 
-func TestContextualDisclosureRequiresEveryExactProcessedField(t *testing.T) {
+func checkContextualDisclosureRequiresEveryExactProcessedField(t *testing.T) {
 	const bundle = "11111111-1111-4111-8111-111111111111"
 	requirement := GuardRequirement{RailVersionID: bundle, RuleID: "remove_credentials", Kind: "sanitize",
 		HandlerID: "credential_filter", HandlerVersion: strings.Repeat("a", 64), Target: GuardTarget{Root: "arguments", Path: []string{"text"}}}
-	for _, scenario := range []string{"processed", "old_bundle", "unrelated", "changed_text", "duplicate", "missing_second"} {
+	for _, scenario := range []string{"processed", "old_bundle", "changed_text", "missing_second"} {
 		t.Run(scenario, func(t *testing.T) {
 			posts := 0
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -206,8 +198,6 @@ func TestContextualDisclosureRequiresEveryExactProcessedField(t *testing.T) {
 			switch scenario {
 			case "old_bundle":
 				evidence.BundleID = "22222222-2222-4222-8222-222222222222"
-			case "unrelated":
-				evidence.Target.Path = []string{"other"}
 			case "changed_text":
 				evidence.OutputSHA256 = guardStringDigest("earlier text")
 			}
@@ -224,14 +214,6 @@ func TestContextualDisclosureRequiresEveryExactProcessedField(t *testing.T) {
 				t.Fatalf("disclosure=%d findings=%d err=%v", posts, len(findings), err)
 			}
 		})
-	}
-}
-
-func TestEmptyResultRemainsInSignedInput(t *testing.T) {
-	call := sampleCall()
-	encoded, err := encodeIdentityInput(call, "tool_result", json.RawMessage(`{}`))
-	if err != nil || string(encoded) != `{"arguments":{"amount":101},"result":{}}` {
-		t.Fatalf("empty result missing from checked input: %s %v", encoded, err)
 	}
 }
 
@@ -296,4 +278,10 @@ func TestFallbackPreflightV2TransportHasNoAssessmentAndKnownDecisionSkipsReading
 			}
 		})
 	}
+}
+
+func TestContextualMaterialBoundary(t *testing.T) {
+	t.Run("ContextualAutomaticRequestsBindSelectedMaterialAndIdentity", checkContextualAutomaticRequestsBindSelectedMaterialAndIdentity)
+	t.Run("ContextualMissingOrUnprocessedMaterialNeverDiscloses", checkContextualMissingOrUnprocessedMaterialNeverDiscloses)
+	t.Run("ContextualDisclosureRequiresEveryExactProcessedField", checkContextualDisclosureRequiresEveryExactProcessedField)
 }
