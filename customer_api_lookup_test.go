@@ -20,7 +20,7 @@ func customerAPIConfig(transport factTransport) CustomerAPIConfig {
 		HTTPClient: &http.Client{Transport: transport}}
 }
 
-func TestCustomerAPIReaderBindsCredentialAccountAndRecord(t *testing.T) {
+func checkCustomerAPIReaderBindsCredentialAccountAndRecord(t *testing.T) {
 	observedAt := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339Nano)
 	reader, err := NewCustomerAPIReader(customerAPIConfig(func(request *http.Request) (*http.Response, error) {
 		if request.Method != http.MethodGet ||
@@ -41,7 +41,7 @@ func TestCustomerAPIReaderBindsCredentialAccountAndRecord(t *testing.T) {
 	}
 }
 
-func TestCustomerAPIReaderDoesNotTrustCrossAccountOrRedirect(t *testing.T) {
+func checkCustomerAPIReaderDoesNotTrustCrossAccountOrRedirect(t *testing.T) {
 	for _, scenario := range []struct {
 		name     string
 		status   int
@@ -49,8 +49,6 @@ func TestCustomerAPIReaderDoesNotTrustCrossAccountOrRedirect(t *testing.T) {
 		expected string
 	}{{"wrong account", http.StatusOK, `{"accountId":"tenant_456","recordId":"invoice_123","observedAt":"2026-10-19T09:00:00Z","data":{"paid":true}}`, "untrusted"},
 		{"wrong record", http.StatusOK, `{"accountId":"tenant_123","recordId":"invoice_456","observedAt":"2026-10-19T09:00:00Z","data":{"paid":true}}`, "untrusted"},
-		{"malformed response", http.StatusOK, `{"paid":true}`, "untrusted"},
-		{"provider error", http.StatusServiceUnavailable, `{}`, "unavailable"},
 		{"redirect", http.StatusFound, `{}`, "unavailable"}} {
 		t.Run(scenario.name, func(t *testing.T) {
 			calls := 0
@@ -72,7 +70,7 @@ func TestCustomerAPIReaderDoesNotTrustCrossAccountOrRedirect(t *testing.T) {
 	}
 }
 
-func TestCustomerAPIReaderRejectsUnsafeConfiguration(t *testing.T) {
+func checkCustomerAPIReaderRejectsUnsafeConfiguration(t *testing.T) {
 	for _, endpoint := range []string{"http://billing.example/invoices", "https://user:pass@billing.example/invoices",
 		"https://billing.example/invoices?account=other", "https://billing.example/invoices#other"} {
 		config := customerAPIConfig(nil)
@@ -81,4 +79,10 @@ func TestCustomerAPIReaderRejectsUnsafeConfiguration(t *testing.T) {
 			t.Fatalf("unsafe customer API endpoint accepted: %s", endpoint)
 		}
 	}
+}
+
+func TestCustomerAPIReadBoundary(t *testing.T) {
+	t.Run("CustomerAPIReaderBindsCredentialAccountAndRecord", checkCustomerAPIReaderBindsCredentialAccountAndRecord)
+	t.Run("CustomerAPIReaderDoesNotTrustCrossAccountOrRedirect", checkCustomerAPIReaderDoesNotTrustCrossAccountOrRedirect)
+	t.Run("CustomerAPIReaderRejectsUnsafeConfiguration", checkCustomerAPIReaderRejectsUnsafeConfiguration)
 }

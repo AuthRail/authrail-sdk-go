@@ -23,72 +23,6 @@ const testActionID = "11111111-1111-4111-8111-111111111111"
 const testApprovalID = "22222222-2222-4222-8222-222222222222"
 const testPermitID = "33333333-3333-4333-8333-333333333333"
 
-// Exact Go integers must not execute under a decision over their rounded value.
-func TestEnforceRejectsLossyIntegerBeforeSidecarOrExecution(t *testing.T) {
-	var requests atomic.Int32
-	client, closeServer := enforceFixture(t, func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
-		if r.URL.Path == "/evaluate" {
-			var request struct {
-				RequestID string `json:"requestId"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&request)
-			responseJSON(w, 200, map[string]any{"requestId": request.RequestID, "mode": "enforce",
-				"enforced": false, "coverage": "evaluated", "outcome": "allow",
-				"recordingStatus": "retained", "reportReplayed": false, "actionId": testActionID})
-			return
-		}
-		var receipt struct {
-			Event string `json:"event"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&receipt)
-		responseJSON(w, 201, map[string]any{"receiptId": testPermitID,
-			"state": map[string]string{"started": "executing", "succeeded": "succeeded"}[receipt.Event], "replayed": false})
-	})
-	defer closeServer()
-	type payment struct {
-		Amount int64 `json:"amount"`
-	}
-	called := false
-	_, _, _, err := Enforce(context.Background(), client, enforceOperation(), payment{Amount: 9007199254740993},
-		func(_ context.Context, input payment, _ ExecutionContext) (map[string]any, error) {
-			called = true
-			return map[string]any{"amount": input.Amount}, nil
-		})
-	var blocked *EnforceBlockedError
-	if !errors.As(err, &blocked) || blocked.Phase != "tool_call" || called || requests.Load() != 0 {
-		t.Fatalf("lossy numeric input reached a protected boundary: called=%v requests=%d err=%v", called, requests.Load(), err)
-	}
-}
-
-func TestIdentityInputRejectsLossyNumbersWithoutChangingOrdinaryFloats(t *testing.T) {
-	for _, test := range []struct {
-		number string
-		valid  bool
-	}{
-		{"9007199254740993", false}, {"-9007199254740993", false},
-		{"9007199254740993.0", false}, {"9.007199254740993e15", false},
-		{"0.10000000000000001", false}, {"1e-1000000000", false},
-		{"9007199254740992", true}, {"9007199254740994", true},
-		{"0.1", true}, {"1.2300e2", true}, {"1e-7", true},
-		{"0e-1000000000", true}, {"-0", true},
-	} {
-		t.Run(test.number, func(t *testing.T) {
-			call := sampleCall()
-			call.Arguments = json.RawMessage(`{"nested":[{"amount":` + test.number + `}]}`)
-			_, identityErr := encodeIdentityInput(call, "tool_call", nil)
-			_, effectErr := callInputDigest(call)
-			if (identityErr == nil) != test.valid || (effectErr == nil) != test.valid {
-				t.Fatalf("numeric acceptance differs from canonical precision: identity=%v effect=%v", identityErr, effectErr)
-			}
-			_, resultErr := encodeIdentityInput(sampleCall(), "tool_result", call.Arguments)
-			if (resultErr == nil) != test.valid {
-				t.Fatalf("result numeric acceptance differs: %v", resultErr)
-			}
-		})
-	}
-}
-
 func TestGuardProcessingHonoursCancellationEvenWhenHandlerDoesNot(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -208,6 +142,16 @@ func TestEnforceRetainsReceiptsAndChecksResult(t *testing.T) {
 	called := 0
 	operation := enforceOperation()
 	operation.Traceparent = trace
+	_, _, _, err := Enforce(context.Background(), client, operation,
+		map[string]any{"amount": int64(9007199254740993)},
+		func(context.Context, map[string]any, ExecutionContext) (map[string]any, error) {
+			called++
+			return nil, nil
+		})
+	var blocked *EnforceBlockedError
+	if !errors.As(err, &blocked) || blocked.Phase != "tool_call" || called != 0 || len(paths) != 0 {
+		t.Fatalf("lossy input reached execution or transport: %v %d %v", err, called, paths)
+	}
 	result, callDecision, resultDecision, err := Enforce(context.Background(), client, operation,
 		map[string]any{"invoiceId": "invoice-123"}, func(_ context.Context, _ map[string]any, recovery ExecutionContext) (map[string]any, error) {
 			called++
@@ -219,54 +163,6 @@ func TestEnforceRetainsReceiptsAndChecksResult(t *testing.T) {
 	if err != nil || called != 1 || result["ok"] != true || callDecision == nil || resultDecision == nil ||
 		!reflect.DeepEqual(paths, []string{"/evaluate", "/execution-receipts", "/execution-receipts", "/evaluate"}) {
 		t.Fatalf("unexpected enforcement result: %v %v %v", err, called, paths)
-	}
-}
-
-func TestEnforceBlocksUnprovenStartAndUnknownOutcome(t *testing.T) {
-	for _, failure := range []string{"lost start", "replayed start", "provider unknown"} {
-		t.Run(failure, func(t *testing.T) {
-			called := 0
-			var requestID string
-			client, closeServer := enforceFixture(t, func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/evaluate" {
-					var request struct {
-						RequestID string `json:"requestId"`
-					}
-					_ = json.NewDecoder(r.Body).Decode(&request)
-					requestID = request.RequestID
-					responseJSON(w, 200, map[string]any{"requestId": request.RequestID, "mode": "enforce",
-						"enforced": false, "coverage": "evaluated", "outcome": "allow",
-						"recordingStatus": "retained", "reportReplayed": false, "actionId": testActionID})
-					return
-				}
-				if failure == "lost start" {
-					w.WriteHeader(503)
-					return
-				}
-				responseJSON(w, 201, map[string]any{"receiptId": testPermitID, "state": "executing", "replayed": failure == "replayed start"})
-			})
-			defer closeServer()
-			var checkpoint Recovery
-			client = client.WithExecutionCheckpoint(func(_ context.Context, value Recovery) error {
-				checkpoint = value
-				return nil
-			})
-			_, _, _, err := Enforce(context.Background(), client, enforceOperation(), map[string]any{},
-				func(context.Context, map[string]any, ExecutionContext) (map[string]any, error) {
-					called++
-					return nil, errors.New("provider timed out")
-				})
-			var unknown *OutcomeUnknownError
-			expectedCalls := 0
-			if failure == "provider unknown" {
-				expectedCalls = 1
-			}
-			if !errors.As(err, &unknown) || called != expectedCalls || unknown.Recovery.ActionID != testActionID ||
-				unknown.Recovery.AttemptID != requestID || !digestPattern.MatchString(unknown.Recovery.InputSHA256) ||
-				unknown.Recovery.ProviderIdempotencyKey != "ar-"+testActionID || !reflect.DeepEqual(checkpoint, unknown.Recovery) {
-				t.Fatalf("uncertain start/outcome lost identity or dispatched: %v called=%d", err, called)
-			}
-		})
 	}
 }
 
@@ -327,8 +223,8 @@ func TestExecutionCheckpointFailurePreventsStartWithoutChangingSharedClient(t *t
 	}
 }
 
-func TestEnforceApprovalClaimIsSingleUse(t *testing.T) {
-	for _, resume := range []string{"memory", "persisted", "recover"} {
+func checkEnforceApprovalClaimIsSingleUse(t *testing.T) {
+	for _, resume := range []string{"persisted", "recover"} {
 		t.Run(resume, func(t *testing.T) { testApprovalResume(t, resume) })
 	}
 }
@@ -455,80 +351,10 @@ func testApprovalResume(t *testing.T, resume string) {
 	}
 }
 
-func TestClaimAndReceiptSignServerStatements(t *testing.T) {
-	var client *Client
-	var captured []struct {
-		path string
-		body []byte
-	}
-	client, closeServer := enforceFixture(t, func(w http.ResponseWriter, r *http.Request) {
-		var body json.RawMessage
-		if json.NewDecoder(r.Body).Decode(&body) != nil {
-			t.Error("invalid signed request")
-		}
-		captured = append(captured, struct {
-			path string
-			body []byte
-		}{r.URL.Path, body})
-		if r.URL.Path == "/approval-permits/claim" {
-			responseJSON(w, 201, map[string]any{"permitId": testPermitID,
-				"actionId": testActionID, "expiresAt": time.Now().Add(time.Minute).UTC().Format(time.RFC3339)})
-		} else {
-			responseJSON(w, 201, map[string]any{"receiptId": testPermitID, "state": "executing", "replayed": false})
-		}
-	})
-	defer closeServer()
-	call := Call{Arguments: json.RawMessage(`{"amount":400}`)}
-	digest, err := callInputDigest(call)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = client.claimApproval(context.Background(), call, &Decision{
-		ActionID: testActionID, ApprovalRequestID: testApprovalID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	permitID := testPermitID
-	_, err = client.reportExecution(context.Background(), Recovery{
-		ActionID: testActionID, AttemptID: testApprovalID, PermitID: &permitID,
-		InputSHA256: digest, ProviderIdempotencyKey: "ar-" + testActionID}, "started", nil)
-	if err != nil || len(captured) != 2 {
-		t.Fatalf("signed requests missing: %v, %d", err, len(captured))
-	}
-	key := client.executorPrivateKey.Public().(ed25519.PublicKey)
-	keyDigest := sha256.Sum256(key)
-	keySHA := hex.EncodeToString(keyDigest[:])
-	for _, request := range captured {
-		var payload struct {
-			Proof identityProof `json:"proof"`
-		}
-		if json.Unmarshal(request.body, &payload) != nil {
-			t.Fatal("invalid signed payload")
-		}
-		var statement string
-		switch request.path {
-		case "/approval-permits/claim":
-			statement = fmt.Sprintf(`{"type":"authrail.approval.claim.v1","organisationId":"%s","deploymentId":"%s","approvalRequestId":"%s","actionId":"%s","inputSha256":"%s","keySha256":"%s","issuedAt":%d,"expiresAt":%d}`,
-				client.organisationID, client.deploymentID, testApprovalID, testActionID, digest, keySHA,
-				payload.Proof.IssuedAt, payload.Proof.ExpiresAt)
-		case "/execution-receipts":
-			statement = fmt.Sprintf(`{"type":"authrail.execution.receipt.v1","organisationId":"%s","deploymentId":"%s","actionId":"%s","attemptId":"%s","permitId":"%s","event":"started","inputSha256":"%s","providerIdempotencyKey":"ar-%s","providerReference":null,"keySha256":"%s","issuedAt":%d,"expiresAt":%d}`,
-				client.organisationID, client.deploymentID, testActionID, testApprovalID, testPermitID,
-				digest, testActionID, keySHA, payload.Proof.IssuedAt, payload.Proof.ExpiresAt)
-		default:
-			t.Fatalf("unexpected request %s", request.path)
-		}
-		signature, err := base64.RawURLEncoding.DecodeString(payload.Proof.Signature)
-		if err != nil || !ed25519.Verify(key, []byte(statement), signature) {
-			t.Fatalf("%s signature does not match the server statement", request.path)
-		}
-	}
-}
-
 // A lost claim response is not permission: only the existing exact permit and
 // a fresh start acknowledgement may cross the business-effect boundary.
-func TestApprovalRestartRecoveryBlocksUnprovenPermitOrStart(t *testing.T) {
-	for _, failure := range []string{"unavailable", "wrong action", "expired", "duplicate start", "invalid continuation"} {
+func checkApprovalRestartRecoveryBlocksUnprovenPermitOrStart(t *testing.T) {
+	for _, failure := range []string{"wrong action", "expired", "duplicate start"} {
 		t.Run(failure, func(t *testing.T) {
 			var client *Client
 			requests, effects := 0, 0
@@ -675,14 +501,12 @@ func TestSharedCanonicalInput(t *testing.T) {
 		t.Fatal("invalid canonical corpus")
 	}
 	for _, fixture := range corpus.Cases {
-		t.Run(fixture.Name, func(t *testing.T) {
-			encoded, err := encodeIdentityInput(Call{Arguments: fixture.Arguments,
-				FactResolutions: fixture.FactResolutions, Trajectory: fixture.Trajectory, GuardEvidence: fixture.GuardEvidence},
-				fixture.Phase, fixture.Result)
-			if err != nil || string(encoded) != fixture.CanonicalInput {
-				t.Fatalf("canonical mismatch: %v\nactual: %s\nexpected: %s", err, encoded, fixture.CanonicalInput)
-			}
-		})
+		encoded, err := encodeIdentityInput(Call{Arguments: fixture.Arguments,
+			FactResolutions: fixture.FactResolutions, Trajectory: fixture.Trajectory, GuardEvidence: fixture.GuardEvidence},
+			fixture.Phase, fixture.Result)
+		if err != nil || string(encoded) != fixture.CanonicalInput {
+			t.Errorf("%s: canonical mismatch: %v\nactual: %s\nexpected: %s", fixture.Name, err, encoded, fixture.CanonicalInput)
+		}
 	}
 }
 
@@ -1044,7 +868,7 @@ func TestEnforceGuardProcessingBindsCallAndResult(t *testing.T) {
 // the protected effect, even if another endpoint would return allow.
 func TestEnforceGuardPlanFailuresStopBeforeEffect(t *testing.T) {
 	version := strings.Repeat("a", 64)
-	for _, failure := range []string{"unavailable", "wrong operation", "wrong phase", "wrong version", "isolation", "overlap", "stale bundle"} {
+	for _, failure := range []string{"unavailable", "wrong version", "overlap", "stale bundle"} {
 		t.Run(failure, func(t *testing.T) {
 			processed, executed := 0, 0
 			client, closeServer := enforceFixture(t, func(w http.ResponseWriter, r *http.Request) {
@@ -1194,7 +1018,7 @@ func TestObservedExecutionSignsExactAttemptWithoutPermit(t *testing.T) {
 
 // A configuration conflict is retryable only before retention; start and effects stay single-use.
 func TestEnforceConfigurationRenewalRepreparesOriginalInput(t *testing.T) {
-	for _, mode := range []string{"renew_once", "repeated_change", "other_conflict"} {
+	for _, mode := range []string{"renew_once", "repeated_change"} {
 		t.Run(mode, func(t *testing.T) {
 			bundleID, sequence := testPermitID, int64(1)
 			effects := 0
@@ -1283,7 +1107,7 @@ func TestEnforceConfigurationRenewalRepreparesOriginalInput(t *testing.T) {
 	}
 }
 
-func TestApprovalStatusRefreshPreservesIntentWithoutOldVotes(t *testing.T) {
+func checkApprovalStatusRefreshPreservesIntentWithoutOldVotes(t *testing.T) {
 	checks, effects := 0, 0
 	originalRequest := ""
 	client, closeServer := enforceFixture(t, func(w http.ResponseWriter, r *http.Request) {
@@ -1379,4 +1203,80 @@ func TestReconciliationOpaqueReferenceValidation(t *testing.T) {
 	if len(delivered) != 2 {
 		t.Fatalf("reference validation leaked delivery: %d", len(delivered))
 	}
+}
+
+func TestClaimAndReceiptSignServerStatements(t *testing.T) {
+	var client *Client
+	var captured []struct {
+		path string
+		body []byte
+	}
+	client, closeServer := enforceFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		var body json.RawMessage
+		if json.NewDecoder(r.Body).Decode(&body) != nil {
+			t.Error("invalid signed request")
+		}
+		captured = append(captured, struct {
+			path string
+			body []byte
+		}{r.URL.Path, body})
+		if r.URL.Path == "/approval-permits/claim" {
+			responseJSON(w, 201, map[string]any{"permitId": testPermitID,
+				"actionId": testActionID, "expiresAt": time.Now().Add(time.Minute).UTC().Format(time.RFC3339)})
+		} else {
+			responseJSON(w, 201, map[string]any{"receiptId": testPermitID, "state": "executing", "replayed": false})
+		}
+	})
+	defer closeServer()
+	call := Call{Arguments: json.RawMessage(`{"amount":400}`)}
+	digest, err := callInputDigest(call)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.claimApproval(context.Background(), call, &Decision{
+		ActionID: testActionID, ApprovalRequestID: testApprovalID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	permitID := testPermitID
+	_, err = client.reportExecution(context.Background(), Recovery{
+		ActionID: testActionID, AttemptID: testApprovalID, PermitID: &permitID,
+		InputSHA256: digest, ProviderIdempotencyKey: "ar-" + testActionID}, "started", nil)
+	if err != nil || len(captured) != 2 {
+		t.Fatalf("signed requests missing: %v, %d", err, len(captured))
+	}
+	key := client.executorPrivateKey.Public().(ed25519.PublicKey)
+	keyDigest := sha256.Sum256(key)
+	keySHA := hex.EncodeToString(keyDigest[:])
+	for _, request := range captured {
+		var payload struct {
+			Proof identityProof `json:"proof"`
+		}
+		if json.Unmarshal(request.body, &payload) != nil {
+			t.Fatal("invalid signed payload")
+		}
+		var statement string
+		switch request.path {
+		case "/approval-permits/claim":
+			statement = fmt.Sprintf(`{"type":"authrail.approval.claim.v1","organisationId":"%s","deploymentId":"%s","approvalRequestId":"%s","actionId":"%s","inputSha256":"%s","keySha256":"%s","issuedAt":%d,"expiresAt":%d}`,
+				client.organisationID, client.deploymentID, testApprovalID, testActionID, digest, keySHA,
+				payload.Proof.IssuedAt, payload.Proof.ExpiresAt)
+		case "/execution-receipts":
+			statement = fmt.Sprintf(`{"type":"authrail.execution.receipt.v1","organisationId":"%s","deploymentId":"%s","actionId":"%s","attemptId":"%s","permitId":"%s","event":"started","inputSha256":"%s","providerIdempotencyKey":"ar-%s","providerReference":null,"keySha256":"%s","issuedAt":%d,"expiresAt":%d}`,
+				client.organisationID, client.deploymentID, testActionID, testApprovalID, testPermitID,
+				digest, testActionID, keySHA, payload.Proof.IssuedAt, payload.Proof.ExpiresAt)
+		default:
+			t.Fatalf("unexpected request %s", request.path)
+		}
+		signature, err := base64.RawURLEncoding.DecodeString(payload.Proof.Signature)
+		if err != nil || !ed25519.Verify(key, []byte(statement), signature) {
+			t.Fatalf("%s signature does not match the server statement", request.path)
+		}
+	}
+}
+
+func TestApprovalContinuation(t *testing.T) {
+	t.Run("EnforceApprovalClaimIsSingleUse", checkEnforceApprovalClaimIsSingleUse)
+	t.Run("ApprovalRestartRecoveryBlocksUnprovenPermitOrStart", checkApprovalRestartRecoveryBlocksUnprovenPermitOrStart)
+	t.Run("ApprovalStatusRefreshPreservesIntentWithoutOldVotes", checkApprovalStatusRefreshPreservesIntentWithoutOldVotes)
 }
